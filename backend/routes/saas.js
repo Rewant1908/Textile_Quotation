@@ -6,8 +6,9 @@
  *   PUT    /api/saas/organization              → Update org branding, currency, tax_rate, invoice_prefix
  *   GET    /api/saas/members                   → List org team members + pending invitations
  *   POST   /api/saas/invitations               → Invite new admin/staff/dealer (enforces plan max_users)
- *   PATCH  /api/saas/members/:memberId         → Change member role or active status
+ *   PATCH  /api/saas/members/:memberId         → Change member role or active status (owner rules apply)
  *   DELETE /api/saas/invitations/:inviteId     → Revoke pending invitation
+ *   GET    /api/saas/super/billing             → Bank transfers waiting for approval
  *   GET    /api/saas/super/organizations       → Super-admin platform tenant directory
  *   PATCH  /api/saas/super/organizations/:id   → Super-admin upgrade plan / toggle suspend
  */
@@ -20,13 +21,16 @@ import config from '../config.js';
 import logger from '../logger.js';
 import { checkPermission } from '../middleware/checkPermission.js';
 import { getOrgId } from '../tenantContext.js';
-import { currentUsagePeriod, PLAN_LIMITS } from '../services/usageMeterService.js';
+import { currentUsagePeriod, PLAN_LIMITS, effectiveLimits } from '../services/usageMeterService.js';
 import { auditFromReq } from '../services/auditService.js';
+import { forgetAccess } from '../services/memberAccess.js';
+import { seal } from '../services/secretBox.js';
 import {
     PLAN_CATALOG,
     addDaysIso,
     initiateGatewayPayment,
-    lookupKhaltiStatus,
+    availableGateways,
+    confirmPayment,
     activateSubscriptionBilling,
 } from '../services/saasBillingService.js';
 
@@ -38,14 +42,24 @@ function currentOrgId(req) {
     return req.orgId || getOrgId(1);
 }
 
-function requireSuperAdmin(req, res, next) {
+/** Seats in use: active members plus invitations that can still be accepted. */
+async function seatsUsed(conn, orgId) {
+    const [row] = await conn.query(
+        `SELECT (SELECT COUNT(*) FROM organization_members WHERE organization_id = ? AND is_active = 1)
+              + (SELECT COUNT(*) FROM organization_invitations WHERE organization_id = ? AND status = 'pending' AND expires_at > NOW()) AS used`,
+        [orgId, orgId]);
+    return Number(row.used);
+}
+
+async function requireSuperAdmin(req, res, next) {
     const authHeader = req.headers['authorization'];
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
     try {
         const decoded = jwt.verify(authHeader.slice(7), config.auth.jwtSecret, { algorithms: ['HS256'] });
-        if (decoded.platform_role !== 'super_admin') {
+        const [live] = await pool.query('SELECT platform_role FROM users WHERE user_id = ?', [Number(decoded.user_id) || 0]);
+        if (decoded.platform_role !== 'super_admin' || live?.platform_role !== 'super_admin') {
             return res.status(403).json({ error: 'Forbidden: super_admin access required' });
         }
         req.user = decoded;
@@ -83,7 +97,7 @@ router.get('/my-orgs', async (req, res) => {
         res.json({ orgs });
     } catch (err) {
         logger.error({ err }, '[saas] GET /my-orgs');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -95,7 +109,7 @@ router.get('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
         conn = await pool.getConnection();
         const [org] = await conn.query(
             `SELECT organization_id, name, slug, currency, tax_rate, invoice_prefix, logo_url,
-                    phone, email, address, plan, max_users, max_ai_messages_mo,
+                    phone, email, address, plan, plan_expires_at, max_users, max_ai_messages_mo,
                     ai_messages_used_mo, usage_period, is_active, created_at,
                     whatsapp_phone_number_id, whatsapp_verify_token,
                     (whatsapp_token_enc IS NOT NULL AND whatsapp_token_enc <> '') AS has_whatsapp_token
@@ -114,6 +128,7 @@ router.get('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
         );
 
         const period = currentUsagePeriod();
+        const limits = effectiveLimits(org);
         const aiUsed = org.usage_period === period ? Number(org.ai_messages_used_mo || 0) : 0;
 
         res.json({
@@ -124,15 +139,16 @@ router.get('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
             },
             usage: {
                 active_members: Number(seats?.active_members || 0),
-                max_users: Number(org.max_users || 10),
+                max_users: limits.max_users,
+                plan_expired: limits.expired,
                 total_products: Number(prodCount?.total_products || 0),
                 ai_messages_used: aiUsed,
-                max_ai_messages_mo: Number(org.max_ai_messages_mo || 500),
+                max_ai_messages_mo: limits.max_ai_messages_mo,
             },
         });
     } catch (err) {
         logger.error({ err }, '[saas] GET /organization');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -180,7 +196,7 @@ router.put('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
                 address?.trim() || null,
                 whatsapp_phone_number_id?.trim() || null,
                 whatsapp_verify_token?.trim() || null,
-                whatsapp_token?.trim() || null,
+                whatsapp_token?.trim() ? seal(whatsapp_token.trim()) : null,
                 orgId,
             ]
         );
@@ -200,7 +216,7 @@ router.put('/organization', checkPermission('MANAGE_SYSTEM'), async (req, res) =
         res.json({ success: true, organization: updated });
     } catch (err) {
         logger.error({ err }, '[saas] PUT /organization');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -229,7 +245,7 @@ router.get('/members', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
         res.json({ members, invitations });
     } catch (err) {
         logger.error({ err }, '[saas] GET /members');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -248,19 +264,11 @@ router.post('/invitations', checkPermission('MANAGE_SYSTEM'), async (req, res) =
         const orgId = currentOrgId(req);
         conn = await pool.getConnection();
         const [org] = await conn.query(
-            `SELECT max_users FROM organizations WHERE organization_id = ?`,
+            `SELECT plan, plan_expires_at, max_users FROM organizations WHERE organization_id = ? FOR UPDATE`,
             [orgId]
         );
-        const [cnt] = await conn.query(
-            `SELECT COUNT(*) AS seat_count FROM organization_members WHERE organization_id = ? AND is_active = 1`,
-            [orgId]
-        );
-        const [pendingCnt] = await conn.query(
-            `SELECT COUNT(*) AS p_count FROM organization_invitations WHERE organization_id = ? AND status = 'pending'`,
-            [orgId]
-        );
-        const totalSeats = Number(cnt?.seat_count || 0) + Number(pendingCnt?.p_count || 0);
-        const maxUsers = Number(org?.max_users || 10);
+        const totalSeats = await seatsUsed(conn, orgId);
+        const maxUsers = effectiveLimits(org).max_users;
         if (totalSeats >= maxUsers) {
             return res.status(409).json({
                 error: `User seat limit reached (${totalSeats}/${maxUsers}). Upgrade plan to invite more team members.`,
@@ -295,7 +303,7 @@ router.post('/invitations', checkPermission('MANAGE_SYSTEM'), async (req, res) =
         });
     } catch (err) {
         logger.error({ err }, '[saas] POST /invitations');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -308,22 +316,43 @@ router.patch('/members/:memberId', checkPermission('MANAGE_SYSTEM'), async (req,
     }
 
     let conn;
+    const refuse = async (status, error, code) => { await conn.rollback(); return res.status(status).json({ error, code }); };
     try {
         const orgId = currentOrgId(req);
         conn = await pool.getConnection();
+        await conn.beginTransaction();
+        // Locking the organization makes two people changing owners at once wait for each other.
+        const [org] = await conn.query('SELECT plan, plan_expires_at, max_users FROM organizations WHERE organization_id = ? FOR UPDATE', [orgId]);
         const [member] = await conn.query(
-            `SELECT member_id, user_id, role FROM organization_members WHERE member_id = ? AND organization_id = ?`,
+            `SELECT member_id, user_id, role, is_active FROM organization_members WHERE member_id = ? AND organization_id = ?`,
             [memberId, orgId]
         );
-        if (!member) return res.status(404).json({ error: 'Member not found' });
+        if (!member) return refuse(404, 'Member not found');
+        const nextRole = role ?? member.role;
+        const nextActive = is_active === undefined ? Boolean(member.is_active) : Boolean(is_active);
+        const [{ n: owners }] = await conn.query(
+            "SELECT COUNT(*) AS n FROM organization_members WHERE organization_id = ? AND role = 'owner' AND is_active = 1", [orgId]);
+
+        if (Number(member.user_id) === Number(req.user.user_id)) return refuse(403, 'You cannot change your own access. Ask another owner', 'OWN_ACCESS');
+        // An organization left without an owner may still be given one by an admin.
+        if ((nextRole === 'owner' || member.role === 'owner') && req.user.role !== 'owner' && Number(owners) > 0) {
+            return refuse(403, 'Only an owner can add, change or remove an owner', 'OWNER_ONLY');
+        }
+        if (member.role === 'owner' && member.is_active && Number(owners) <= 1 && (nextRole !== 'owner' || !nextActive)) {
+            return refuse(409, 'A workspace needs at least one active owner', 'LAST_OWNER');
+        }
+        if (nextActive && !member.is_active) {
+            const max = effectiveLimits(org).max_users;
+            const used = await seatsUsed(conn, orgId);
+            if (used >= max) return refuse(409, `All ${max} seats are in use`, 'SEAT_LIMIT_REACHED');
+        }
 
         await conn.query(
-            `UPDATE organization_members
-             SET role = COALESCE(?, role),
-                 is_active = COALESCE(?, is_active)
-             WHERE member_id = ? AND organization_id = ?`,
-            [role || null, is_active !== undefined ? (is_active ? 1 : 0) : null, memberId, orgId]
+            'UPDATE organization_members SET role = ?, is_active = ? WHERE member_id = ? AND organization_id = ?',
+            [nextRole, nextActive ? 1 : 0, memberId, orgId]
         );
+        await conn.commit();
+        forgetAccess(orgId);
         auditFromReq(req, {
             action: 'team.member.update',
             resourceType: 'member',
@@ -332,8 +361,9 @@ router.patch('/members/:memberId', checkPermission('MANAGE_SYSTEM'), async (req,
         });
         res.json({ success: true });
     } catch (err) {
+        if (conn) await conn.rollback();
         logger.error({ err }, '[saas] PATCH /members/:memberId');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -357,7 +387,7 @@ router.delete('/invitations/:inviteId', checkPermission('MANAGE_SYSTEM'), async 
         res.json({ success: true });
     } catch (err) {
         logger.error({ err }, '[saas] DELETE /invitations/:inviteId');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -387,7 +417,7 @@ router.get('/audit-logs', checkPermission('MANAGE_SYSTEM'), async (req, res) => 
         res.json({ logs });
     } catch (err) {
         logger.error({ err }, '[saas] GET /audit-logs');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -424,6 +454,12 @@ router.get('/export', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
             'supplier_payments',
             'transactions',
             'inventory_movements',
+            'organization_members',
+            'yarn_specs', 'yarn_lots', 'yarn_movements', 'mill_workers', 'mill_wage_runs', 'machine_jobs', 'machine_stops',
+            'fabric_constructions', 'weaving_looms', 'weaving_defect_codes', 'weaving_production_orders', 'weaving_warp_sets', 'weaving_beams',
+            'weaving_shift_entries', 'weaving_cost_entries', 'weaving_grey_rolls', 'weaving_roll_inspections',
+            'knitting_machines', 'knitting_fabrics', 'knitting_fabric_yarns', 'knitting_orders', 'knitting_shift_entries', 'knitting_rolls', 'knitting_costs',
+            'process_lots', 'process_lot_inputs', 'process_receipts', 'process_lot_outputs', 'process_cost_entries',
             'audit_logs',
         ];
         const data = {};
@@ -446,7 +482,7 @@ router.get('/export', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
         });
     } catch (err) {
         logger.error({ err }, '[saas] GET /export');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -471,11 +507,12 @@ router.get('/billing', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
             current_plan: org?.plan || 'starter',
             plan_expires_at: org?.plan_expires_at || null,
             plans: Object.values(PLAN_CATALOG),
+            gateways: availableGateways(),
             history,
         });
     } catch (err) {
         logger.error({ err }, '[saas] GET /billing');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -495,8 +532,9 @@ router.post('/billing/checkout', checkPermission('MANAGE_SYSTEM'), async (req, r
     if (!['monthly', 'annual'].includes(billing_cycle)) {
         return res.status(400).json({ error: 'billing_cycle must be monthly or annual' });
     }
-    if (!['khalti', 'esewa', 'bank_transfer', 'manual'].includes(payment_gateway)) {
-        return res.status(400).json({ error: 'Unsupported payment_gateway' });
+    // The free plan needs no payment, so it needs no gateway either.
+    if (plan !== 'starter' && !availableGateways().includes(payment_gateway)) {
+        return res.status(400).json({ error: 'This way of paying is not available', code: 'GATEWAY_UNAVAILABLE' });
     }
 
     let conn;
@@ -598,13 +636,13 @@ router.post('/billing/checkout', checkPermission('MANAGE_SYSTEM'), async (req, r
     } catch (err) {
         if (conn) await conn.rollback();
         logger.error({ err }, '[saas] POST /billing/checkout');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
 // ── POST /api/saas/billing/verify — Verify Gateway Payment & Upgrade Org ──────
 router.post('/billing/verify', checkPermission('MANAGE_SYSTEM'), async (req, res) => {
-    const { billing_id, pidx, transaction_id } = req.body;
+    const { billing_id, pidx } = req.body;
     if (!billing_id && !pidx) {
         return res.status(400).json({ error: 'billing_id or pidx is required' });
     }
@@ -630,22 +668,13 @@ router.post('/billing/verify', checkPermission('MANAGE_SYSTEM'), async (req, res
             return res.json({ success: true, already_paid: true, billing: bRow });
         }
 
-        if (bRow.payment_gateway === 'bank_transfer' && !process.env.ALLOW_SELF_VERIFY_BANK) {
+        // Never trust the browser's word for a payment: ask the provider, or wait for the platform admin.
+        const payment = await confirmPayment(bRow);
+        if (!payment.paid) {
             await conn.rollback();
-            return res.status(400).json({ error: 'Bank transfer invoices require Super-Admin approval' });
+            return res.status(payment.manual ? 400 : 402).json({ error: payment.manual ? payment.status : `Payment status: ${payment.status}` });
         }
-
-        let txnId = transaction_id?.trim() || null;
-        if (bRow.payment_gateway === 'khalti' && bRow.gateway_pidx) {
-            const lookup = await lookupKhaltiStatus(bRow.gateway_pidx);
-            if (lookup.status !== 'Completed') {
-                await conn.rollback();
-                return res.status(402).json({ error: `Payment status is ${lookup.status}` });
-            }
-            txnId = txnId || lookup.transaction_id || null;
-        } else {
-            txnId = txnId || `${bRow.payment_gateway.toUpperCase()}-VER-${Date.now()}`;
-        }
+        const txnId = payment.transaction_id || null;
 
         await activateSubscriptionBilling(conn, orgId, bRow, txnId);
         await conn.commit();
@@ -668,8 +697,23 @@ router.post('/billing/verify', checkPermission('MANAGE_SYSTEM'), async (req, res
     } catch (err) {
         if (conn) await conn.rollback();
         logger.error({ err }, '[saas] POST /billing/verify');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
+});
+
+// ── GET /api/saas/super/billing — bank transfers waiting for approval
+router.get('/super/billing', requireSuperAdmin, async (_req, res) => {
+    try {
+        const bills = await pool.query(
+            `SELECT b.billing_id, b.billing_number, b.plan, b.billing_cycle, b.amount, b.currency, b.created_at, o.name AS organization_name
+             FROM saas_billing_invoices b JOIN organizations o ON o.organization_id = b.organization_id
+             WHERE b.status = 'pending' AND b.payment_gateway = 'bank_transfer' ORDER BY b.billing_id LIMIT 200`
+        );
+        res.json({ bills });
+    } catch (err) {
+        logger.error({ err }, '[saas] GET /super/billing');
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
+    }
 });
 
 // ── POST /api/saas/super/billing/:billingId/approve — Super-Admin Bank Approval
@@ -696,7 +740,7 @@ router.post('/super/billing/:billingId/approve', requireSuperAdmin, async (req, 
     } catch (err) {
         if (conn) await conn.rollback();
         logger.error({ err }, '[saas] POST /super/billing/:billingId/approve');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -718,7 +762,7 @@ router.get('/super/organizations', requireSuperAdmin, async (_req, res) => {
         res.json({ organizations: rows });
     } catch (err) {
         logger.error({ err }, '[saas] GET /super/organizations');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 
@@ -739,23 +783,27 @@ router.patch('/super/organizations/:id', requireSuperAdmin, async (req, res) => 
         await conn.query(
             `UPDATE organizations
              SET plan               = COALESCE(?, plan),
+                 plan_expires_at    = IF(?, NULL, plan_expires_at),
                  is_active          = COALESCE(?, is_active),
                  max_users          = COALESCE(?, max_users),
                  max_ai_messages_mo = COALESCE(?, max_ai_messages_mo)
              WHERE organization_id = ?`,
             [
                 plan || null,
+                plan ? 1 : 0, // a plan set by hand has no end date
                 is_active !== undefined ? (is_active ? 1 : 0) : null,
                 max_users !== undefined ? Number(max_users) : (defaults ? defaults.max_users : null),
                 max_ai_messages_mo !== undefined ? Number(max_ai_messages_mo) : (defaults ? defaults.max_ai_messages_mo : null),
                 targetOrgId,
             ]
         );
-        const [updated] = await conn.query(`SELECT * FROM organizations WHERE organization_id = ?`, [targetOrgId]);
+        forgetAccess(targetOrgId);
+        const [updated] = await conn.query(
+            `SELECT organization_id, name, slug, plan, plan_expires_at, max_users, max_ai_messages_mo, is_active FROM organizations WHERE organization_id = ?`, [targetOrgId]);
         res.json({ success: true, organization: updated });
     } catch (err) {
         logger.error({ err }, '[saas] PATCH /super/organizations/:id');
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'Something went wrong. Please try again' });
     } finally { if (conn) conn.release(); }
 });
 

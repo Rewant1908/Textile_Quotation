@@ -201,8 +201,7 @@ export default function DeadStockAnalytics({ user }) {
             {/* ── Header ──────────────────────────────────────────────────────── */}
             <section className="ds-header card">
                 <div className="ds-header-copy">
-                    <p className="eyebrow">Inventory Intelligence</p>
-                    <h2>Dead Stock Analytics</h2>
+                    <h2>Dead stock</h2>
                     <p className="muted-copy">
                         Track idle inventory, capital locked in dead &amp; slow-moving thans,
                         and make recovery decisions before stock becomes a write-off.

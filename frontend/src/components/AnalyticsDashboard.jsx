@@ -234,8 +234,7 @@ export default function AnalyticsDashboard({ user }) {
             {/* ── Hero */}
             <section className="card ops-hero">
                 <div>
-                    <p className="eyebrow">Revenue Intelligence</p>
-                    <h2>Analytics Dashboard</h2>
+                    <h2>Analytics</h2>
                     <p>Retailer rankings, supplier margin, payment aging, monthly P&amp;L, and dead-stock geography — all in one place.</p>
                 </div>
                 <div className={`ops-risk ${aging60plus > 0 ? 'risk-high' : totalOutstand > 0 ? 'risk-mid' : 'risk-low'}`}>

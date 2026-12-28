@@ -40,6 +40,40 @@ export function addDaysIso(startIso, days) {
     return dt.toISOString().slice(0, 10)
 }
 
+/** Pretend payments are for tests and demos only. They must never unlock a paid plan on a live server. */
+const sandboxAllowed = () => process.env.NODE_ENV === 'test' || process.env.BILLING_SANDBOX === '1'
+
+/** Ways to pay that this server can actually check. Bank transfers are approved by the platform admin. */
+export function availableGateways() {
+    return [
+        ...(process.env.KHALTI_SECRET_KEY || sandboxAllowed() ? ['khalti'] : []),
+        ...(process.env.ESEWA_SECRET_KEY && process.env.ESEWA_MERCHANT_CODE ? ['esewa'] : []),
+        'bank_transfer',
+    ]
+}
+
+/** Asks the payment provider whether this bill was really paid. Returns { paid, status, transaction_id }. */
+export async function confirmPayment(bill) {
+    if (bill.payment_gateway === 'khalti' && bill.gateway_pidx) {
+        if (!process.env.KHALTI_SECRET_KEY && !sandboxAllowed()) return { paid: false, status: 'Khalti is not set up' }
+        const found = await lookupKhaltiStatus(bill.gateway_pidx)
+        const rightAmount = found.total_amount === undefined ? !process.env.KHALTI_SECRET_KEY
+            : Number(found.total_amount) === Math.round(Number(bill.amount) * 100)
+        return { paid: found.status === 'Completed' && rightAmount, status: rightAmount ? found.status : 'Amount does not match', transaction_id: found.transaction_id }
+    }
+    if (bill.payment_gateway === 'esewa' && process.env.ESEWA_SECRET_KEY && process.env.ESEWA_MERCHANT_CODE) {
+        const url = new URL(process.env.ESEWA_STATUS_URL || 'https://epay.esewa.com.np/api/epay/transaction/status/')
+        url.search = new URLSearchParams({
+            product_code: process.env.ESEWA_MERCHANT_CODE, total_amount: Number(bill.amount).toFixed(2), transaction_uuid: bill.billing_number,
+        })
+        const res = await fetch(url)
+        if (!res.ok) throw new Error(`eSewa status check failed (${res.status})`)
+        const found = await res.json()
+        return { paid: found.status === 'COMPLETE' && Number(found.total_amount) === Number(bill.amount), status: found.status, transaction_id: found.ref_id }
+    }
+    return { paid: false, status: 'Waiting for approval by the platform admin', manual: true }
+}
+
 export async function initiateGatewayPayment({ billingNumber, amount, orgName, gateway, returnUrl }) {
     if (gateway === 'khalti' && process.env.KHALTI_SECRET_KEY) {
         const endpoint = process.env.KHALTI_EPAYMENT_URL || 'https://khalti.com/api/v2/epayment/initiate/'

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import API from '../../api'
-import { errorText } from '../manufacturing/format'
+import { errorText } from '../../utils/format'
 import { STRINGS } from '../floor/strings'
 
 export default function StaffJobsPanel() {
@@ -27,7 +27,7 @@ export default function StaffJobsPanel() {
             <h3>Staff phones</h3>
             <p className="mfg-hint">Choose the jobs each person sees on their phone. This tidies their screen; it does not change what their login is allowed to do.</p>
             {error && <p className="mfg-error" role="alert">{error}</p>}
-            {data?.staff.length === 0 && <p className="mfg-hint">No staff yet. Invite them from Workspace, under Team.</p>}
+            {data?.staff.length === 0 && <p className="mfg-hint">No staff yet. Invite them under Settings, Team.</p>}
             {data?.staff.length > 0 && (
                 <div className="mfg-table">
                     <table>

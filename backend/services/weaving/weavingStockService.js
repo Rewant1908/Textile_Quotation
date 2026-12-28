@@ -439,12 +439,14 @@ export async function listYarnMovements(pool, orgId, filters = {}) {
         return await conn.query(
             `SELECT ym.*,
                     yl.lot_code, ys.spec_code, ys.yarn_name,
-                    wpo.order_number,
+                    COALESCE(wpo.order_number, ko.order_number) AS order_number, ws.set_number,
                     wb.beam_code
              FROM yarn_movements ym
              JOIN yarn_lots yl ON yl.yarn_lot_id = ym.yarn_lot_id AND yl.organization_id = ym.organization_id
              JOIN yarn_specs ys ON ys.yarn_spec_id = yl.yarn_spec_id AND ys.organization_id = yl.organization_id
              LEFT JOIN weaving_production_orders wpo ON wpo.production_order_id = ym.production_order_id AND wpo.organization_id = ym.organization_id
+             LEFT JOIN knitting_orders ko ON ko.knitting_order_id = ym.knitting_order_id AND ko.organization_id = ym.organization_id
+             LEFT JOIN weaving_warp_sets ws ON ws.warp_set_id = ym.warp_set_id AND ws.organization_id = ym.organization_id
              LEFT JOIN weaving_beams wb ON wb.beam_id = ym.beam_id AND wb.organization_id = ym.organization_id
              WHERE ${clauses.join(' AND ')}
              ORDER BY ym.created_at DESC, ym.movement_id DESC

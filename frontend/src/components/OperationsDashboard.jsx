@@ -221,8 +221,7 @@ export default function OperationsDashboard({ user }) {
             {/* ── Hero ─────────────────────────────────────────────────────── */}
             <section className="card ops-hero">
                 <div>
-                    <p className="eyebrow">Wholesale intelligence</p>
-                    <h2>Inventory Operating System</h2>
+                    <h2>Operations</h2>
                     <p>
                         Bale-to-Than visibility, retailer memory, stock movement,
                         margin signals, and procurement intelligence in one operating view.

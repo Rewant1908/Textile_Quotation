@@ -39,7 +39,8 @@ API.interceptors.response.use(
             ['post', 'put', 'patch', 'delete'].includes(method) &&
             !url.includes('/login') &&
             !url.includes('/signup') &&
-            !url.includes('/agents/chat')
+            !url.includes('/agents/chat') &&
+            !url.includes('/calculate/')
         ) {
             broadcastErpSync(`${method}:${url}`)
         }

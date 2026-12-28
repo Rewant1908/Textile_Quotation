@@ -82,7 +82,7 @@ export default function AdminProductManager({ user }) {
 
     return (
         <div className="card">
-            <h2>Manage Products & Pricing</h2>
+            <h2>Products and prices</h2>
             {toast && <div className={`toast toast-${toast.type}`}>{toast.msg}</div>}
 
             <div className="form-grid" style={{ marginBottom: '20px' }}>

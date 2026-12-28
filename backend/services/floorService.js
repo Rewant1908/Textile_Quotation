@@ -5,9 +5,13 @@ import { recordAudit } from './auditService.js';
 import { invalidatePortalCaches } from './cacheInvalidation.js';
 import { WeavingError as DomainError, withTransaction } from './weaving/weavingCommon.js';
 
-export const FLOOR_JOBS = Object.freeze(['weave', 'grey', 'check', 'process', 'store']);
+export const FLOOR_JOBS = Object.freeze(['weave', 'grey', 'knit', 'check', 'store']);
 
-const parseJobs = (v) => (v === null || v === undefined ? [...FLOOR_JOBS] : v.split(',').filter((j) => FLOOR_JOBS.includes(j)));
+/** No list, or a list that only names jobs we no longer have, means every job. */
+const parseJobs = (v) => {
+    const jobs = (v || '').split(',').filter((j) => FLOOR_JOBS.includes(j));
+    return jobs.length ? jobs : [...FLOOR_JOBS];
+};
 
 export async function getMyJobs(pool, orgId, user) {
     const [row] = await pool.query(
@@ -44,31 +48,28 @@ export async function setStaffJobs(pool, orgId, memberId, jobs, actor = {}) {
     return listStaffJobs(pool, orgId);
 }
 
-/** Finds a stock roll, an unchecked grey roll or a process lot from the code on its label. */
+/** Finds a stock roll, or a woven or knitted roll that is still waiting for its check, from the code on its label. */
 export async function scanCode(pool, orgId, rawCode) {
     const code = String(rawCode || '').trim();
     if (!code || code.length > 60) throw new DomainError('Scan or type a code', 400);
 
     const [stock] = await pool.query(
         `SELECT t.than_id, t.than_code, t.fabric_type, t.color, t.design, t.remaining_stock, t.warehouse_location, t.status,
-                g.roll_id, g.inspection_status, o.output_id, o.lot_id, o.disposition, l.status AS lot_status
+                g.roll_id, COALESCE(g.inspection_status, k.inspection_status) AS inspection_status, k.knit_roll_id
          FROM thans t
          LEFT JOIN weaving_grey_rolls g ON g.roll_id = t.weaving_roll_id AND g.organization_id = t.organization_id
-         LEFT JOIN process_lot_outputs o ON o.than_id = t.than_id AND o.organization_id = t.organization_id
-         LEFT JOIN process_lots l ON l.lot_id = o.lot_id AND l.organization_id = o.organization_id
+         LEFT JOIN knitting_rolls k ON k.knit_roll_id = t.knit_roll_id AND k.organization_id = t.organization_id
          WHERE t.organization_id = ? AND t.than_code = ?`,
         [orgId, code]
     );
     if (stock) {
         const inspect = stock.roll_id
             ? { kind: 'grey', roll_id: stock.roll_id }
-            : stock.output_id && stock.lot_status === 'partially_received'
-                ? { kind: 'output', lot_id: stock.lot_id, output_id: stock.output_id }
-                : null;
+            : stock.knit_roll_id ? { kind: 'knit', roll_id: stock.knit_roll_id } : null;
         return {
             kind: 'roll', code: stock.than_code, than_id: stock.than_id, fabric: stock.fabric_type,
             color: stock.color, design: stock.design, length: Number(stock.remaining_stock), unit: 'meter',
-            location: stock.warehouse_location, quality: stock.inspection_status || stock.disposition || null,
+            location: stock.warehouse_location, quality: stock.inspection_status || null,
             stock_status: stock.status, inspect,
         };
     }
@@ -86,11 +87,20 @@ export async function scanCode(pool, orgId, rawCode) {
             quality: grey.inspection_status, stock_status: null, inspect: { kind: 'grey', roll_id: grey.roll_id },
         };
     }
-    const [lot] = await pool.query(
-        'SELECT lot_id, lot_number, process_type, target_color, target_design, status FROM process_lots WHERE organization_id = ? AND lot_number = ?',
+    const [knit] = await pool.query(
+        `SELECT r.*, f.fabric_name FROM knitting_rolls r
+         JOIN knitting_orders o ON o.knitting_order_id = r.knitting_order_id AND o.organization_id = r.organization_id
+         JOIN knitting_fabrics f ON f.fabric_id = o.fabric_id AND f.organization_id = o.organization_id
+         WHERE r.organization_id = ? AND r.roll_code = ?`,
         [orgId, code]
     );
-    if (lot) return { kind: 'lot', code: lot.lot_number, ...lot };
+    if (knit) {
+        return {
+            kind: 'roll', code: knit.roll_code, than_id: null, fabric: knit.fabric_name, color: null, design: null,
+            length: Number(knit.length_m), unit: 'meter', location: knit.warehouse_location, quality: knit.inspection_status,
+            stock_status: null, inspect: { kind: 'knit', roll_id: knit.knit_roll_id },
+        };
+    }
     throw new DomainError(`Nothing found for "${code}"`, 404, 'CODE_NOT_FOUND');
 }
 
@@ -120,19 +130,21 @@ export async function moveRoll(pool, orgId, payload, actor = {}) {
 }
 
 export async function listFloorWork(pool, orgId) {
-    const [orders, lots] = await Promise.all([
+    const [orders, knitting] = await Promise.all([
         pool.query(
-            `SELECT o.production_order_id, o.order_number, o.unit, o.planned_qty, o.produced_qty, o.loom_id, l.loom_code, c.construction_name
+            `SELECT o.production_order_id, o.order_number, o.unit, o.planned_qty, o.produced_qty, l.loom_id, l.loom_code, c.construction_name
              FROM weaving_production_orders o
              JOIN fabric_constructions c ON c.construction_id = o.construction_id AND c.organization_id = o.organization_id
-             LEFT JOIN weaving_looms l ON l.loom_id = o.loom_id AND l.organization_id = o.organization_id
-             WHERE o.organization_id = ? AND o.status IN ('released','in_progress','partially_produced')
+             LEFT JOIN weaving_looms l ON l.organization_id = o.organization_id AND (l.loom_id = o.loom_id OR l.loom_id IN
+                (SELECT b.loom_id FROM weaving_beams b WHERE b.organization_id = o.organization_id AND b.production_order_id = o.production_order_id AND b.status = 'in_use'))
+             WHERE o.organization_id = ? AND o.status IN ('released','in_progress','partially_produced') AND o.made_by = 'own'
              ORDER BY l.loom_code, o.production_order_id`, [orgId]),
         pool.query(
-            `SELECT l.lot_id, l.lot_number, l.process_type, l.target_color, l.target_design, s.supplier_name AS job_worker
-             FROM process_lots l
-             LEFT JOIN suppliers s ON s.supplier_id = l.supplier_id AND s.organization_id = l.organization_id
-             WHERE l.organization_id = ? AND l.status IN ('in_process','partially_received') ORDER BY l.lot_id DESC LIMIT 200`, [orgId]),
+            `SELECT o.knitting_order_id, o.order_number, o.planned_kg, o.produced_kg, f.fabric_name, m.machine_code
+             FROM knitting_orders o
+             JOIN knitting_fabrics f ON f.fabric_id = o.fabric_id AND f.organization_id = o.organization_id
+             LEFT JOIN knitting_machines m ON m.machine_id = o.machine_id AND m.organization_id = o.organization_id
+             WHERE o.organization_id = ? AND o.status = 'running' ORDER BY m.machine_code, o.knitting_order_id LIMIT 200`, [orgId]),
     ]);
-    return { orders, lots };
+    return { orders, knitting };
 }

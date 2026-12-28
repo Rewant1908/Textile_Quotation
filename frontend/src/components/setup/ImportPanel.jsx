@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import API from '../../api'
 import RollQr from '../ui/RollQr'
-import { errorText } from '../manufacturing/format'
+import { errorText } from '../../utils/format'
 import { readFile, saveFile, toCsv } from './readSheet'
 
 export default function ImportPanel() {

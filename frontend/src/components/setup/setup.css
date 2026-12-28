@@ -15,3 +15,17 @@
     .print-area, .print-area * { visibility: visible !important; }
     .print-area { position: absolute; inset: 0 auto auto 0; width: 100%; max-height: none; overflow: visible; }
 }
+
+.mfg-hint { margin: 6px 0; max-width: 72ch; color: var(--muted); font-size: 14px; }
+.mfg-error { margin: 12px 0; padding: 10px 14px; border-radius: 8px; background: #fae6e4; color: #a81e1e; }
+.mfg-link { padding: 0; border: 0; background: none; color: var(--red); font: inherit; font-weight: 600; cursor: pointer; text-decoration: underline; }
+.mfg-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; align-items: end; margin: 14px 0; }
+.mfg-field { display: block; }
+.mfg-field > span { display: block; margin-bottom: 5px; font-size: 13px; font-weight: 600; }
+.mfg-actions { display: flex; gap: 8px; margin-top: 12px; }
+.mfg-facts { display: flex; flex-wrap: wrap; gap: 10px 32px; margin: 14px 0; }
+.mfg-facts dt { font-size: 13px; color: var(--muted); }
+.mfg-facts dd { margin: 0; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.mfg-table { overflow-x: auto; margin-top: 12px; }
+.old h3 { font-size: 16px; }
+.old h4 { margin: 22px 0 6px; font-size: 14px; }
