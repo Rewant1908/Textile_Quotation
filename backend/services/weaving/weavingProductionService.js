@@ -4,7 +4,6 @@
 
 import { recordAudit } from '../auditService.js';
 import { listLooms } from './weavingMasterService.js';
-import { restateRollCosts } from './weavingRollQcService.js';
 import { lengthToMeters, sqlMeters } from '../units.js';
 import { assertModuleOn } from '../moduleService.js';
 import {
@@ -16,10 +15,6 @@ import {
     roundNum,
     getWeavingPolicy,
 } from './weavingCommon.js';
-import { oneOf, number, id as requireId } from '../mill/inputs.js';
-import { readStops, saveStops } from '../mill/machineService.js';
-import { readOperator } from '../mill/workerService.js';
-import { picksInMeters } from '../mill/textileMath.js';
 
 export const ALLOWED_ORDER_TRANSITIONS = Object.freeze({
     draft: ['planned', 'released', 'cancelled'],
@@ -37,7 +32,7 @@ const VALID_PRIORITIES = new Set(['low', 'normal', 'high', 'urgent']);
 const VALID_SHIFTS = new Set(['A', 'B', 'C', 'DAY', 'NIGHT']);
 const VALID_BEAM_STATUSES = new Set(['prepared', 'assigned', 'in_use', 'completed', 'scrapped', 'returned']);
 
-export async function assertLoomAssignable(conn, orgId, loomId, excludeOrderId = null) {
+async function assertLoomAssignable(conn, orgId, loomId, excludeOrderId = null) {
     const [loom] = await conn.query(
         'SELECT * FROM weaving_looms WHERE loom_id = ? AND organization_id = ? FOR UPDATE',
         [loomId, orgId]
@@ -69,17 +64,6 @@ export async function assertLoomAssignable(conn, orgId, loomId, excludeOrderId =
             { conflicting_order: conflict }
         );
     }
-    // One order may run on several looms, so a mounted beam also keeps a loom busy.
-    const [mounted] = await conn.query(
-        `SELECT b.beam_code, o.order_number FROM weaving_beams b
-         JOIN weaving_production_orders o ON o.production_order_id = b.production_order_id AND o.organization_id = b.organization_id
-         WHERE b.organization_id = ? AND b.loom_id = ? AND b.status = 'in_use' AND o.production_order_id <> ?
-           AND o.status IN ('planned','released','in_progress','partially_produced') LIMIT 1`,
-        [orgId, loomId, excludeOrderId || 0]
-    );
-    if (mounted) {
-        throw new WeavingError(`Loom "${loom.loom_code}" is running beam ${mounted.beam_code} for order "${mounted.order_number}"`, 409, 'LOOM_CONFLICT');
-    }
     return loom;
 }
 
@@ -96,12 +80,6 @@ export async function createProductionOrder(pool, orgId, payload, actor = {}) {
             ? assertNonNegativeNumber(payload.target_selling_price, 'target_selling_price')
             : null;
     const initialStatus = payload.status === 'planned' ? 'planned' : 'draft';
-    const made_by = oneOf(payload.made_by, ['own', 'outside'], 'Made by', 'own');
-    const outside = made_by === 'outside';
-    const supplier_id = outside ? requireId(payload.supplier_id, 'outside weaver') : null;
-    const job_rate = outside ? number(payload.job_rate, 'Job charge', { fallback: null }) : null;
-    const allowed_loss_pct = outside ? number(payload.allowed_loss_pct, 'Allowed loss %', { max: 50, fallback: 2 }) : 0;
-    if (outside && loom_id) throw new WeavingError('An outside order does not use your own looms', 400);
 
     if (!Number.isInteger(construction_id) || construction_id <= 0) {
         throw new WeavingError('construction_id is required', 400);
@@ -146,11 +124,6 @@ export async function createProductionOrder(pool, orgId, payload, actor = {}) {
             }
         }
 
-        if (outside) {
-            const [supplier] = await conn.query('SELECT supplier_id FROM suppliers WHERE supplier_id = ? AND organization_id = ? AND is_deleted = 0', [supplier_id, orgId]);
-            if (!supplier) throw new WeavingError('Outside weaver not found', 404);
-        }
-
         const shrinkageFactor = 1 + Number(construction.shrinkage_allowance_pct || 0) / 100;
         const planned_warp_qty = roundNum(planned_qty * Number(construction.warp_qty_per_output) * shrinkageFactor, 3);
         const planned_weft_qty = roundNum(planned_qty * Number(construction.weft_qty_per_output) * shrinkageFactor, 3);
@@ -160,13 +133,13 @@ export async function createProductionOrder(pool, orgId, payload, actor = {}) {
             `INSERT INTO weaving_production_orders
                 (organization_id, order_number, construction_id, sales_order_id, customer_id, loom_id,
                  planned_qty, unit, planned_warp_qty, planned_weft_qty, due_date, priority, status,
-                 target_selling_price, notes, created_by, made_by, supplier_id, job_rate, allowed_loss_pct)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 target_selling_price, notes, created_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 orgId, tempNumber, construction_id, sales_order_id, customer_id, loom_id,
                 planned_qty, construction.output_unit, planned_warp_qty, planned_weft_qty,
                 due_date, priority, initialStatus, target_selling_price, payload.notes || null,
-                actor.user_id || null, made_by, supplier_id, job_rate, allowed_loss_pct,
+                actor.user_id || null,
             ]
         );
         const production_order_id = Number(ins.insertId);
@@ -287,10 +260,6 @@ export async function transitionProductionOrder(pool, orgId, orderId, payload, a
             `UPDATE weaving_production_orders SET ${sets.join(', ')} WHERE production_order_id = ? AND organization_id = ?`,
             params
         );
-        if (target_status === 'completed') {
-            await restateRollCosts(conn, orgId, orderId);
-            await conn.query("UPDATE weaving_beams SET status = 'completed' WHERE organization_id = ? AND production_order_id = ? AND status = 'in_use'", [orgId, orderId]);
-        }
 
         await recordAudit(conn, {
             orgId,
@@ -581,18 +550,17 @@ export async function assignBeam(pool, orgId, beamId, payload, actor = {}) {
 export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
     const production_order_id = Number(payload.production_order_id);
     const loom_id = Number(payload.loom_id);
-    let beam_id = payload.beam_id ? Number(payload.beam_id) : null;
+    const beam_id = payload.beam_id ? Number(payload.beam_id) : null;
     const report_date = toDateOnly(payload.report_date, true);
     const shift_name = String(payload.shift_name || 'A').trim().toUpperCase();
+    const operator_name = String(payload.operator_name || actor.username || '').trim();
     const entry_type = payload.entry_type === 'correction' ? 'correction' : 'production';
     const corrects_entry_id = payload.corrects_entry_id ? Number(payload.corrects_entry_id) : null;
     const produced_qty = Number(payload.produced_qty ?? 0);
     const warp_consumed_qty = assertNonNegativeNumber(payload.warp_consumed_qty ?? 0, 'warp_consumed_qty');
     const weft_consumed_qty = assertNonNegativeNumber(payload.weft_consumed_qty ?? 0, 'weft_consumed_qty');
     const waste_qty = assertNonNegativeNumber(payload.waste_qty ?? 0, 'waste_qty');
-    const shift_minutes = number(payload.shift_minutes, 'Shift length', { min: 1, max: 1440, whole: true, fallback: 480 });
-    const { stops, minutes: stopMinutes } = readStops(payload.stops, 'weaving', shift_minutes);
-    const downtime_minutes = stops.length ? stopMinutes : Number(payload.downtime_minutes ?? 0);
+    const downtime_minutes = Number(payload.downtime_minutes ?? 0);
 
     if (!Number.isInteger(production_order_id) || production_order_id <= 0) {
         throw new WeavingError('production_order_id is required', 400);
@@ -603,6 +571,7 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
     if (!VALID_SHIFTS.has(shift_name)) {
         throw new WeavingError(`shift_name must be one of: ${[...VALID_SHIFTS].join(', ')}`, 400);
     }
+    if (!operator_name) throw new WeavingError('operator_name is required', 400);
     if (!Number.isFinite(produced_qty)) throw new WeavingError('produced_qty must be finite', 400);
     if (entry_type === 'production' && produced_qty < 0) {
         throw new WeavingError('produced_qty cannot be negative on a production shift entry', 400);
@@ -615,11 +584,8 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
     }
 
     return withTransaction(pool, async (conn) => {
-        const { worker_id, operator_name } = await readOperator(conn, orgId, payload, actor);
         const [order] = await conn.query(
-            `SELECT o.*, c.ppi FROM weaving_production_orders o
-             JOIN fabric_constructions c ON c.construction_id = o.construction_id AND c.organization_id = o.organization_id
-             WHERE o.production_order_id = ? AND o.organization_id = ? FOR UPDATE`,
+            'SELECT * FROM weaving_production_orders WHERE production_order_id = ? AND organization_id = ? FOR UPDATE',
             [production_order_id, orgId]
         );
         if (!order) throw new WeavingError('Production order not found in organization', 404);
@@ -634,21 +600,12 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
             throw new WeavingError('Order is already completed; only corrective adjustments are permitted', 409, 'ORDER_COMPLETED');
         }
 
-        if (order.made_by === 'outside') {
-            throw new WeavingError('This order is woven outside. Receive its rolls instead of logging a shift', 409, 'ORDER_IS_OUTSIDE');
-        }
-
         const [loom] = await conn.query(
-            'SELECT loom_id, status, rpm FROM weaving_looms WHERE loom_id = ? AND organization_id = ?',
+            'SELECT loom_id, status FROM weaving_looms WHERE loom_id = ? AND organization_id = ?',
             [loom_id, orgId]
         );
         if (!loom) throw new WeavingError('Loom not found in organization', 404);
-        const [mounted] = await conn.query(
-            `SELECT beam_id FROM weaving_beams WHERE organization_id = ? AND loom_id = ? AND production_order_id = ? AND status = 'in_use' LIMIT 1`,
-            [orgId, loom_id, production_order_id]
-        );
-        beam_id = beam_id || mounted?.beam_id || null;
-        if (order.loom_id && Number(order.loom_id) !== loom_id && !mounted) {
+        if (order.loom_id && Number(order.loom_id) !== loom_id) {
             throw new WeavingError(
                 `Shift loom #${loom_id} does not match order "${order.order_number}" assigned loom #${order.loom_id}`,
                 409,
@@ -727,30 +684,21 @@ export async function recordShiftEntry(pool, orgId, payload, actor = {}) {
             );
         }
 
-        // Efficiency = picks made / picks possible in the whole shift.
-        const picks = number(payload.picks, 'Picks', { whole: true, max: 1e12, fallback: null })
-            ?? (order.ppi ? picksInMeters(lengthToMeters(produced_qty, order.unit), order.ppi) : null);
-        const efficiency_pct = entry_type === 'production' && picks !== null && loom.rpm
-            ? Math.min(999, roundNum((picks / (Number(loom.rpm) * shift_minutes)) * 100, 1)) : null;
-
         const ins = await conn.query(
             `INSERT INTO weaving_shift_entries
                 (organization_id, production_order_id, loom_id, beam_id, report_date, shift_name,
                  operator_user_id, operator_name, produced_qty, unit, warp_consumed_qty, weft_consumed_qty,
-                 waste_qty, downtime_minutes, downtime_reason, entry_type, corrects_entry_id, notes, created_by,
-                 worker_id, shift_minutes, picks, efficiency_pct)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 waste_qty, downtime_minutes, downtime_reason, entry_type, corrects_entry_id, notes, created_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 orgId, production_order_id, loom_id, beam_id, report_date, shift_name,
                 payload.operator_user_id || actor.user_id || null, operator_name,
                 produced_qty, order.unit, warp_consumed_qty, weft_consumed_qty, waste_qty,
                 downtime_minutes, payload.downtime_reason || null, entry_type, corrects_entry_id,
                 payload.notes || null, actor.user_id || null,
-                worker_id, shift_minutes, picks, efficiency_pct,
             ]
         );
         const shift_entry_id = Number(ins.insertId);
-        await saveStops(conn, orgId, 'shift_entry_id', shift_entry_id, stops);
 
         let nextStatus = order.status;
         if (['planned', 'released'].includes(order.status)) {
@@ -825,7 +773,7 @@ export async function listProductionOrders(pool, orgId, filters = {}) {
                     wy.spec_code AS warp_spec_code, wy.yarn_name AS warp_yarn_name, wy.unit AS warp_unit,
                     fy.spec_code AS weft_spec_code, fy.yarn_name AS weft_yarn_name, fy.unit AS weft_unit,
                     wl.loom_code, wl.loom_name, wl.status AS loom_status,
-                    c.customer_name, sup.supplier_name,
+                    c.customer_name,
                     so.order_number AS sales_order_number,
                     GREATEST(0, ROUND(wpo.planned_qty - wpo.produced_qty, 2)) AS remaining_qty,
                     (SELECT COALESCE(SUM(CASE WHEN ym.movement_type='issue' THEN ym.quantity WHEN ym.movement_type='return' THEN -ym.quantity ELSE 0 END),0)
@@ -860,7 +808,6 @@ export async function listProductionOrders(pool, orgId, filters = {}) {
              JOIN yarn_specs fy ON fy.yarn_spec_id = fc.weft_yarn_spec_id AND fy.organization_id = fc.organization_id
              LEFT JOIN weaving_looms wl ON wl.loom_id = wpo.loom_id AND wl.organization_id = wpo.organization_id
              LEFT JOIN customers c ON c.customer_id = wpo.customer_id AND c.organization_id = wpo.organization_id
-             LEFT JOIN suppliers sup ON sup.supplier_id = wpo.supplier_id AND sup.organization_id = wpo.organization_id
              LEFT JOIN orders so ON so.order_id = wpo.sales_order_id AND so.organization_id = wpo.organization_id
              WHERE ${clauses.join(' AND ')}
              ORDER BY

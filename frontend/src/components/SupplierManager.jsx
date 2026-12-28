@@ -158,7 +158,7 @@ export default function SupplierManager({ user }) {
 
     return (
         <div className="card">
-            <h2>Suppliers</h2>
+            <h2>Supplier Intelligence</h2>
             {toast && <div className={`toast toast-${toast.type}`}>{toast.msg}</div>}
 
             {/* ── Form ── */}

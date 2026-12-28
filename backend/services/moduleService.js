@@ -1,16 +1,16 @@
 // backend/services/moduleService.js
 // Per-organization module switches, so a mill can start with one department.
-// Everything is on by default; only "off" is stored. Switching a department off hides it and stops
+// Everything is on by default; only "off" is stored. Switching a process off hides it and stops
 // new work, and is refused while work is still open so nothing gets stranded.
 
 import { WeavingError as DomainError } from './weaving/weavingCommon.js';
+import { PROCESSES } from './processing/processCatalogue.js';
 import { recordAudit } from './auditService.js';
 
 const PREFIX = 'module_off:';
 
 export const MODULES = Object.freeze([
-    { code: 'weaving', name: 'Weaving', group: 'Manufacturing' },
-    { code: 'knitting', name: 'Knitting', group: 'Manufacturing' },
+    ...PROCESSES.filter((p) => p.engine).map((p) => ({ code: p.code, name: p.name, group: 'Manufacturing' })),
     { code: 'purchasing', name: 'Suppliers & bale intake', group: 'Office' },
     { code: 'sales', name: 'Sales, retailers & quotations', group: 'Office' },
     { code: 'insights', name: 'Dead stock & analytics', group: 'Office' },
@@ -49,8 +49,8 @@ export async function setModule(pool, orgId, code, isOn, actor = {}) {
                 `SELECT COUNT(*) AS n FROM weaving_production_orders
                  WHERE organization_id = ? AND status NOT IN ('completed','cancelled')`, [orgId])
             : await pool.query(
-                `SELECT COUNT(*) AS n FROM knitting_orders
-                 WHERE organization_id = ? AND status IN ('planned','running')`, [orgId]);
+                `SELECT COUNT(*) AS n FROM process_lots
+                 WHERE organization_id = ? AND process_type = ? AND status IN ('in_process','partially_received')`, [orgId, code]);
         if (Number(n) > 0) {
             throw new DomainError(`${mod.name} still has ${n} open job(s). Finish or cancel them first`, 409, 'MODULE_HAS_OPEN_WORK');
         }

@@ -9,16 +9,6 @@ export const PLAN_LIMITS = Object.freeze({
     enterprise: { max_users: 200, max_ai_messages_mo: 25000 },
 })
 
-/** Limits in force today. A paid plan that has run out falls back to the free limits until it is renewed. */
-export function effectiveLimits(org) {
-    const expired = org.plan !== 'starter' && org.plan_expires_at && new Date(org.plan_expires_at) < new Date()
-    return {
-        expired: Boolean(expired),
-        max_users: expired ? PLAN_LIMITS.starter.max_users : Number(org.max_users || PLAN_LIMITS.starter.max_users),
-        max_ai_messages_mo: expired ? PLAN_LIMITS.starter.max_ai_messages_mo : Number(org.max_ai_messages_mo || PLAN_LIMITS.starter.max_ai_messages_mo),
-    }
-}
-
 export function currentUsagePeriod() {
     return new Date().toISOString().slice(0, 7) // YYYY-MM
 }
@@ -33,7 +23,7 @@ export async function consumeAiQuota(orgId, db = pool) {
     try {
         await conn.beginTransaction()
         const [org] = await conn.query(
-            `SELECT organization_id, is_active, plan, plan_expires_at, max_ai_messages_mo, ai_messages_used_mo, usage_period
+            `SELECT organization_id, is_active, max_ai_messages_mo, ai_messages_used_mo, usage_period
              FROM organizations WHERE organization_id = ? FOR UPDATE`,
             [orgId]
         )
@@ -47,7 +37,7 @@ export async function consumeAiQuota(orgId, db = pool) {
         }
 
         const used = org.usage_period === period ? Number(org.ai_messages_used_mo || 0) : 0
-        const limit = effectiveLimits(org).max_ai_messages_mo
+        const limit = Number(org.max_ai_messages_mo || 500)
         if (used >= limit) {
             await conn.rollback()
             return { allowed: false, used, limit, period, reason: `Monthly AI quota reached (${used}/${limit}). Upgrade plan to continue.`, statusCode: 429 }

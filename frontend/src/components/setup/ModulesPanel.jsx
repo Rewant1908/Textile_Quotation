@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import API from '../../api'
-import { errorText } from '../../utils/format'
+import { errorText } from '../manufacturing/format'
 
 export default function ModulesPanel({ onModules }) {
     const [modules, setModules] = useState([])

@@ -12,7 +12,6 @@ import {
     getWeavingPolicy,
     setWeavingPolicy,
 } from './weavingCommon.js';
-import { text, number, oneOf } from '../mill/inputs.js';
 
 const VALID_YARN_UNITS = new Set(['kg', 'cone', 'bag', 'lb']);
 const VALID_YARN_QUALITY = new Set(['approved', 'quarantine', 'rejected']);
@@ -455,13 +454,6 @@ export async function createConstruction(pool, orgId, payload, actor = {}) {
         payload.shrinkage_allowance_pct !== undefined && payload.shrinkage_allowance_pct !== ''
             ? assertNonNegativeNumber(payload.shrinkage_allowance_pct, 'shrinkage_allowance_pct')
             : 2.0;
-    const weave = text(payload.weave, 40);
-    const total_ends = number(payload.total_ends, 'Total ends', { min: 1, whole: true, fallback: epi ? Math.round(epi * target_width_inches) : null });
-    const reed_count = number(payload.reed_count, 'Reed count', { above: true, fallback: null });
-    const warp_crimp_pct = number(payload.warp_crimp_pct, 'Warp crimp %', { max: 50, fallback: 0 });
-    const weft_crimp_pct = number(payload.weft_crimp_pct, 'Weft crimp %', { max: 50, fallback: 0 });
-    const wage_basis = oneOf(payload.wage_basis, ['meter', 'thousand_picks'], 'Wage basis', 'meter');
-    const wage_rate = number(payload.wage_rate, 'Wage rate', { fallback: null });
     const output_unit = String(payload.output_unit || 'meter').trim().toLowerCase();
     const effective_date = toDateOnly(payload.effective_date, true);
     const product_id = payload.product_id ? Number(payload.product_id) : null;
@@ -505,14 +497,12 @@ export async function createConstruction(pool, orgId, payload, actor = {}) {
             `INSERT INTO fabric_constructions
                 (organization_id, construction_code, construction_name, version, effective_date,
                  warp_yarn_spec_id, weft_yarn_spec_id, epi, ppi, target_width_inches, target_gsm,
-                 warp_qty_per_output, weft_qty_per_output, shrinkage_allowance_pct, output_unit, product_id, is_active, notes,
-                 weave, total_ends, reed_count, warp_crimp_pct, weft_crimp_pct, wage_basis, wage_rate)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 warp_qty_per_output, weft_qty_per_output, shrinkage_allowance_pct, output_unit, product_id, is_active, notes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
             [
                 orgId, construction_code, construction_name, version, effective_date,
                 warp_yarn_spec_id, weft_yarn_spec_id, epi, ppi, target_width_inches, target_gsm,
                 warp_qty_per_output, weft_qty_per_output, shrinkage_allowance_pct, output_unit, product_id, payload.notes || null,
-                weave, total_ends, reed_count, warp_crimp_pct, weft_crimp_pct, wage_basis, wage_rate,
             ]
         );
         const construction_id = Number(ins.insertId);
@@ -571,9 +561,6 @@ export async function createLoom(pool, orgId, payload, actor = {}) {
             ? assertPositiveNumber(payload.daily_capacity_m, 'daily_capacity_m')
             : null;
 
-    const target_efficiency_pct = number(payload.target_efficiency_pct, 'Target efficiency %', { min: 1, max: 100, fallback: 85 });
-    const service_every_days = number(payload.service_every_days, 'Service interval', { min: 1, whole: true, fallback: null });
-
     if (!loom_code) throw new WeavingError('loom_code is required', 400);
     if (!loom_name) throw new WeavingError('loom_name is required', 400);
     if (!VALID_LOOM_TYPES.has(loom_type)) {
@@ -587,9 +574,9 @@ export async function createLoom(pool, orgId, payload, actor = {}) {
         try {
             const ins = await conn.query(
                 `INSERT INTO weaving_looms
-                    (organization_id, loom_code, loom_name, loom_type, reed_space_inches, rpm, daily_capacity_m, location, status, notes, target_efficiency_pct, service_every_days)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [orgId, loom_code, loom_name, loom_type, reed_space_inches, rpm, daily_capacity_m, payload.location || null, status, payload.notes || null, target_efficiency_pct, service_every_days]
+                    (organization_id, loom_code, loom_name, loom_type, reed_space_inches, rpm, daily_capacity_m, location, status, notes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                [orgId, loom_code, loom_name, loom_type, reed_space_inches, rpm, daily_capacity_m, payload.location || null, status, payload.notes || null]
             );
             const loom_id = Number(ins.insertId);
             await recordAudit(conn, {

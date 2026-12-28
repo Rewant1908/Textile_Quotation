@@ -310,7 +310,7 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
         assert.equal(Number(thanRow.remaining_stock), 45);
         assert.equal(thanRow.status, 'available');
         // Warp: 20*200 = 4000 + wastage 5*200 = 1000 + Weft qLot: 10*180 = 1800 + labor: 600 = 7400 over 55m (45+10) = 134.55/m
-        assert.equal(Number(thanRow.cost_per_meter), 78.91); // 6,800 of yarn over the 100 m ordered + 600 of other cost over 55 m made
+        assert.equal(Number(thanRow.cost_per_meter), 134.55);
 
         // Accepted grey roll with product_id=NULL IS now discoverable via AI search_product_stock (LEFT JOIN fix!)
         const accSearch = await runWithTenant({ orgId, userId: ownerId, role: 'owner' }, () =>
@@ -576,7 +576,7 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
         }
 
         // 4d. Dealer sees sellable roll without internal cost_per_meter / margin_per_meter; Owner sees both
-        const tokenDealer = jwt.sign({ user_id: null, username: `pr_dealer_${nonce}`, role: 'dealer', org_id: orgId }, config.auth.jwtSecret, { expiresIn: '1h' });
+        const tokenDealer = jwt.sign({ user_id: ownerId, username: `pr_dealer_${nonce}`, role: 'dealer', org_id: orgId }, config.auth.jwtSecret, { expiresIn: '1h' });
         const dealerSearch = await api('GET', `/api/inventory/search?q=PGR1-${nonce}`, tokenDealer);
         assert.equal(dealerSearch.status, 200);
         const dealerMatch = dealerSearch.data.find((r) => r.than_id === holdThanId);
@@ -588,7 +588,7 @@ describe('Weaving Pilot Readiness & Audit Fixes', () => {
         assert.equal(ownerSearch.status, 200);
         const ownerMatch = ownerSearch.data.find((r) => r.than_id === holdThanId);
         assert.ok(ownerMatch);
-        assert.equal(Number(ownerMatch.cost_per_meter), 134.55); // the order is complete, so stock carries the real cost
+        assert.equal(Number(ownerMatch.cost_per_meter), 134.55);
 
         // 4e. Weaving overview endpoint returns HTTP 200 with loom, WIP & policy summaries
         const overviewRes = await api('GET', '/api/weaving/overview', tokenOwner);

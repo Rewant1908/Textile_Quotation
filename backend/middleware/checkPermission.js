@@ -1,6 +1,6 @@
 /**
  * checkPermission middleware
- * Verifies JWT from Authorization: Bearer <token> header, then the live membership and role.
+ * Verifies JWT from Authorization: Bearer <token> header.
  * Attaches decoded user to req.user.
  *
  * Milestone 2: Multi-tenancy support.
@@ -11,9 +11,7 @@
 
 import jwt from 'jsonwebtoken';
 import config from '../config.js';
-import logger from '../logger.js';
 import { runWithTenant } from '../tenantContext.js';
-import { getAccess } from '../services/memberAccess.js';
 
 const JWT_SECRET = config.auth.jwtSecret;
 
@@ -65,10 +63,10 @@ export const PERMISSION_ROLES = {
     WEAVING_INSPECT_QUALITY:   ['owner', 'admin', 'staff'],
     WEAVING_APPROVE_EXCEPTION: ['owner', 'admin'],
 
-    // Mill floor: warping, looms, knitting, machine upkeep; MILL_MANAGE covers masters and wages
-    MILL_VIEW:                 ['owner', 'admin', 'staff'],
-    MILL_OPERATE:              ['owner', 'admin', 'staff'],
-    MILL_MANAGE:               ['owner', 'admin'],
+    // Fabric Processing Vertical (dyeing, printing, finishing, job work …)
+    PROCESS_VIEW:              ['owner', 'admin', 'staff'],
+    PROCESS_OPERATE:           ['owner', 'admin', 'staff'],
+    PROCESS_APPROVE:           ['owner', 'admin'],
 
     // AI agents
     USE_AGENTS:               ['owner', 'admin'],
@@ -78,7 +76,7 @@ export const PERMISSION_ROLES = {
 };
 
 export function checkPermission(requiredPermission) {
-    return async (req, res, next) => {
+    return (req, res, next) => {
         const authHeader = req.headers['authorization'];
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
             return res.status(401).json({ error: 'Unauthorized: missing or malformed token' });
@@ -103,6 +101,10 @@ export function checkPermission(requiredPermission) {
             return res.status(403).json({ error: `Forbidden: unknown permission '${requiredPermission}'` });
         }
 
+        if (!allowedRoles.includes(decoded.role)) {
+            return res.status(403).json({ error: `Forbidden: requires ${requiredPermission}` });
+        }
+
         const orgId = Number(decoded.org_id);
         if (!Number.isInteger(orgId) || orgId <= 0) {
             return res.status(401).json({ error: 'Unauthorized: token missing valid organization context' });
@@ -114,21 +116,6 @@ export function checkPermission(requiredPermission) {
             if (!Number.isInteger(headerOrg) || headerOrg !== orgId) {
                 return res.status(403).json({ error: 'Forbidden: X-Organization-Id header cannot override authenticated tenant' });
             }
-        }
-
-        // The token says who signed in; the database says whether they may still act, and as what.
-        let access;
-        try {
-            access = await getAccess(orgId, decoded.user_id);
-        } catch (err) {
-            logger.error({ err }, 'Could not check workspace access');
-            return res.status(503).json({ error: 'Could not check your access. Please try again' });
-        }
-        if (access.denied) return res.status(403).json({ error: access.denied, code: 'ACCESS_REMOVED' });
-        if (access.role) decoded.role = access.role;
-
-        if (!allowedRoles.includes(decoded.role)) {
-            return res.status(403).json({ error: `Forbidden: requires ${requiredPermission}` });
         }
 
         req.user = decoded;

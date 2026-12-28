@@ -2,7 +2,16 @@ import { useState, useEffect, Component } from 'react'
 import CustomerForm         from './components/CustomerForm'
 import QuotationForm        from './components/QuotationForm'
 import QuotationHistory     from './components/QuotationHistory'
+import AdminProductManager  from './components/AdminProductManager'
+import OperationsDashboard  from './components/OperationsDashboard'
+import BaleManager          from './components/BaleManager'
+import RetailerManager      from './components/RetailerManager'
+import SaleRecorder         from './components/SaleRecorder'
+import SupplierManager      from './components/SupplierManager'
 import LoginPage            from './components/LoginPage'
+import DeadStockAnalytics   from './components/DeadStockAnalytics'
+import AgentChat            from './components/AgentChat'
+import AnalyticsDashboard   from './components/AnalyticsDashboard'
 import DealerDashboard      from './components/DealerDashboard'
 import DealerReceivables    from './components/DealerReceivables'
 import DealerPendingOrders  from './components/DealerPendingOrders'
@@ -10,18 +19,15 @@ import DealerAgeingStock    from './components/DealerAgeingStock'
 import DealerDispatches     from './components/DealerDispatches'
 import Header               from './components/Header'
 import Footer               from './components/Footer'
+import SaasWorkspaceModal   from './components/SaasWorkspaceModal'
+import ManufacturingHub     from './components/manufacturing/ManufacturingHub'
+import SetupPage            from './components/setup/SetupPage'
 import FloorApp             from './components/floor/FloorApp'
-import Workspace            from './components/Workspace'
-import TopBar               from './components/ui/TopBar'
-import { Toaster }          from './components/ui/Kit'
 import API                  from './api'
-import { USER_TABS, menusFor } from './constants/tabs'
-import { go, useRoute }     from './utils/route'
+import { USER_TABS, ADMIN_TABS, TAB_MODULE } from './constants/tabs'
 // theme.css imported first so App.css admin styles always win on shared selectors
 import './theme.css'
 import './App.css'
-import './components/setup/setup.css'
-import './components/ui/erp.css'
 
 const STORAGE_KEY = 'kt_impex_user'
 const TOKEN_KEY   = 'kt_impex_token'
@@ -74,10 +80,10 @@ function App() {
     const [sessionExpired, setSessionExpired] = useState(false)
     const [prefillThan, setPrefillThan]       = useState(null)
     const [orgs, setOrgs]                     = useState([])
+    const [workspaceOpen, setWorkspaceOpen]   = useState(false)
     const [modulesOff, setModulesOff]         = useState([])
     // null = decide by device: staff on a phone start on the phone screens
     const [floorChoice, setFloorChoice]       = useState(null)
-    const route = useRoute()
 
     const handleQuoteThan = (thanOffer) => {
         setPrefillThan(thanOffer)
@@ -87,14 +93,14 @@ function App() {
     const handleLogin = (u) => {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(u))
         setUser(u)
-        setActiveTab(0)
+        setActiveTab(u?.role === 'staff' ? 10 : 0)
     }
 
     const handleLogout = () => {
         localStorage.removeItem(STORAGE_KEY)
         localStorage.removeItem(TOKEN_KEY)
         setOrgs([])
-        go('')
+        setWorkspaceOpen(false)
         setModulesOff([])
         setFloorChoice(null)
         setUser(null)
@@ -120,8 +126,7 @@ function App() {
             }
             localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
             setUser(nextUser)
-            setActiveTab(0)
-            go('')
+            setActiveTab(d?.role === 'staff' ? 10 : 0)
         } catch (err) {
             console.error('Switch org failed:', err)
         }
@@ -155,6 +160,10 @@ function App() {
     const isAdmin = user.role === 'admin' || user.role === 'owner'
     const isStaff = user.role === 'staff'
     const isInternal = isAdmin || isStaff
+    const visibleTabs = (isAdmin ? [10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11] : [10, 7]) // Manufacturing first
+        .filter((idx) => !modulesOff.includes(TAB_MODULE[idx]))
+        .map((idx) => ({ label: ADMIN_TABS[idx], idx }))
+    const resolvedTab = visibleTabs.some((t) => t.idx === activeTab) ? activeTab : 10
     const showFloor = isInternal && (floorChoice ?? (isStaff && window.matchMedia('(max-width: 640px)').matches))
 
     const sessionBanner = sessionExpired && (
@@ -183,37 +192,92 @@ function App() {
         </>
     )
 
-    // ── Mill and office workspace ────────────────────────────────────────────
-    if (isInternal) {
-        const { menus, create } = menusFor(isAdmin, modulesOff)
-        const allowed = menus.flatMap((m) => m.sections.flatMap((sec) => sec.items.map((i) => i.path)))
-        const path = route || allowed[0] || ''
-        const saveOrg = (org) => {
-            const nextUser = { ...user, org_name: org.name || user.org_name, plan: org.plan || user.plan, invoice_prefix: org.invoice_prefix || user.invoice_prefix, logo_url: org.logo_url === undefined ? user.logo_url : org.logo_url }
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
-            setUser(nextUser)
-        }
-        const account = { name: user.username, groups: [
-            orgs.length > 1 && { title: 'Switch business', items: orgs.map((o) => ({ key: `org${o.organization_id}`, label: o.name, disabled: o.organization_id === user.org_id, onSelect: () => handleSwitchOrg(o.organization_id) })) },
-            { items: [
-                isAdmin && { key: 'settings', label: 'Settings', onSelect: () => go('settings/business') },
-                { key: 'phone', label: 'Phone screens', hint: 'What staff see on the floor', onSelect: () => setFloorChoice(true) },
-                { key: 'logout', label: 'Log out', onSelect: handleLogout },
-            ].filter(Boolean) },
-        ].filter(Boolean) }
-        return (
-            <div className="erp">
-                {sessionBanner}
-                <TopBar brand={brandName} logo={user.logo_url} initials={brandInitials} menus={menus} create={create} path={path} account={account} />
-                <main className="content">
-                    <TabErrorBoundary tabKey={path}>
-                        <Workspace path={path} allowed={allowed} user={user} isAdmin={isAdmin} onSaved={saveOrg} onModules={showModules} />
-                    </TabErrorBoundary>
-                </main>
-                <Toaster />
-            </div>
-        )
-    }
+    // ── Internal Operations / Admin / Weaving Staff layout ─────────────────
+    if (isInternal) return (
+        <div className="app">
+            {sessionBanner}
+            <header className="navbar">
+                <div className="brand">
+                    {user.logo_url ? (
+                        <img src={user.logo_url} alt={brandName} style={{ width: 38, height: 38, borderRadius: 8, objectFit: 'cover' }} />
+                    ) : (
+                        <span className="brand-mark">{brandInitials}</span>
+                    )}
+                    <span className="brand-copy">
+                        <span className="brand-name">{brandName}</span>
+                        <span className="brand-sub">Textile Manufacturing &amp; Wholesale ERP · {String(user.plan || 'starter').toUpperCase()}</span>
+                    </span>
+                </div>
+                <div className="userbar" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    {orgs.length > 1 && (
+                        <select className="input" style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+                            value={user.org_id || ''} onChange={e => handleSwitchOrg(Number(e.target.value))}>
+                            {orgs.map(o => <option key={o.organization_id} value={o.organization_id}>{o.name} ({o.org_role})</option>)}
+                        </select>
+                    )}
+                    <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
+                        onClick={() => setFloorChoice(true)}>
+                        Phone screens
+                    </button>
+                    {isAdmin && (
+                        <button type="button" className="btn btn-secondary" style={{ fontSize: 12, padding: '5px 10px' }}
+                            onClick={() => setWorkspaceOpen(true)}>
+                            ⚙ Workspace
+                        </button>
+                    )}
+                    <span className="user-pill">{user.role === 'owner' ? 'Owner' : user.role === 'staff' ? 'Staff' : 'Admin'}: {user.username}</span>
+                    <button className="btn btn-logout" onClick={handleLogout}>Logout</button>
+                </div>
+            </header>
+            <nav className="tabs">
+                {visibleTabs.map(({ label, idx }) => (
+                    <button key={idx}
+                        className={`tab-btn ${resolvedTab === idx ? 'active' : ''}`}
+                        onClick={() => setActiveTab(idx)}>
+                        {label}
+                    </button>
+                ))}
+            </nav>
+            <main className="content">
+                <TabErrorBoundary tabKey={resolvedTab}>
+                    {isAdmin && resolvedTab === 0  && <OperationsDashboard   user={user} />}
+                    {isAdmin && resolvedTab === 1  && <DeadStockAnalytics    user={user} />}
+                    {isAdmin && resolvedTab === 2  && <AnalyticsDashboard    user={user} />}
+                    {isAdmin && resolvedTab === 3  && <SaleRecorder          user={user} />}
+                    {isAdmin && resolvedTab === 4  && <RetailerManager       user={user} />}
+                    {isAdmin && resolvedTab === 5  && <SupplierManager       user={user} />}
+                    {isAdmin && resolvedTab === 6  && <BaleManager           user={user} />}
+                    {resolvedTab === 7             && <QuotationHistory      user={user} />}
+                    {isAdmin && resolvedTab === 8  && <AdminProductManager   user={user} />}
+                    {isAdmin && resolvedTab === 9  && <AgentChat             user={user} />}
+                    {resolvedTab === 10            && <ManufacturingHub      user={user} />}
+                    {isAdmin && resolvedTab === 11 && <SetupPage             onModules={showModules} />}
+                </TabErrorBoundary>
+            </main>
+            <footer className="admin-footer">
+                <div className="admin-footer-inner">
+                    <p className="admin-footer-text">{brandName} | Textile ERP Wholesale &amp; Factory Sourcing Portal</p>
+                </div>
+            </footer>
+            {isAdmin && workspaceOpen && (
+                <SaasWorkspaceModal
+                    user={user}
+                    onClose={() => setWorkspaceOpen(false)}
+                    onOrgUpdated={(updatedOrg) => {
+                        const nextUser = {
+                            ...user,
+                            org_name: updatedOrg.name || user.org_name,
+                            invoice_prefix: updatedOrg.invoice_prefix || user.invoice_prefix,
+                            logo_url: updatedOrg.logo_url !== undefined ? updatedOrg.logo_url : user.logo_url,
+                            plan: updatedOrg.plan || user.plan,
+                        }
+                        localStorage.setItem(STORAGE_KEY, JSON.stringify(nextUser))
+                        setUser(nextUser)
+                    }}
+                />
+            )}
+        </div>
+    )
 
     // ── Dealer layout ─────────────────────────────────────────────────────────
     return (

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import API from '../../api'
 import RollQr from '../ui/RollQr'
-import { newKey } from '../../utils/format'
+import { newKey } from '../manufacturing/format'
 import ScanBox from './ScanBox'
 import { LANGUAGES, STRINGS } from './strings'
 import '../setup/setup.css'
@@ -177,7 +177,7 @@ function Check({ t }) {
         const { inspect } = found
         const res = await send(() => (inspect.kind === 'grey'
             ? API.post(`/weaving/rolls/${inspect.roll_id}/inspect`, { disposition, notes })
-            : API.post(`/knitting/rolls/${inspect.roll_id}/inspect`, { disposition, notes })))
+            : API.post(`/processing/lots/${inspect.lot_id}/outputs/${inspect.output_id}/inspect`, { disposition, qc_notes: notes })))
         if (res) setDone(`${found.code}: ${t[disposition]}`)
     }
     return (
@@ -195,27 +195,29 @@ function Check({ t }) {
                     ) : <p>{t.no_check}</p>}
                 </>
             )}
+            {found?.kind === 'lot' && <p>{t.no_check}</p>}
         </>
     )
 }
 
-function Knit({ t, knitting, reload }) {
-    const [order, setOrder] = useState(null)
-    const [form, setForm] = useState({ weight_kg: '', length_m: '' })
-    const [roll, setRoll] = useState(null)
-    // Kept until the server answers, so pressing Save again after a lost connection cannot make two rolls.
+function Process({ t, lots }) {
+    const [lot, setLot] = useState(null)
+    const [form, setForm] = useState({ meters: '', disposition: 'accepted' })
+    const [code, setCode] = useState('')
     const key = useRef(newKey())
     const { busy, error, send } = useSend(t)
 
-    if (roll) return <Done t={t} code={roll.roll_code} text={`${num(form.weight_kg)} kg`} onNext={() => { setRoll(null); setForm({ weight_kg: '', length_m: '' }) }} />
-    if (!order) {
-        if (knitting.length === 0) return <p>{t.no_work}</p>
+    if (code) return <Done t={t} code={code} text={`${num(form.meters)} ${t.meter}`} onNext={() => { setCode(''); setForm({ meters: '', disposition: 'accepted' }) }} />
+    if (!lot) {
+        if (lots.length === 0) return <p>{t.no_work}</p>
         return (
             <>
-                <h2>{t.choose_machine}</h2>
-                {knitting.map((o) => (
-                    <button key={o.knitting_order_id} type="button" className="floor-row" onClick={() => setOrder(o)}>
-                        <strong>{o.machine_code || '—'}</strong><span>{o.fabric_name}</span><span>{o.order_number} · {num(o.produced_kg)} / {num(o.planned_kg)} kg</span>
+                <h2>{t.choose_lot}</h2>
+                {lots.map((l) => (
+                    <button key={l.lot_id} type="button" className="floor-row" onClick={() => setLot(l)}>
+                        <strong>{l.lot_number}</strong>
+                        <span>{[l.target_color, l.target_design].filter(Boolean).join(' · ')}</span>
+                        <span>{l.job_worker}</span>
                     </button>
                 ))}
             </>
@@ -223,14 +225,18 @@ function Knit({ t, knitting, reload }) {
     }
     const save = async (e) => {
         e.preventDefault()
-        const res = await send(() => API.post(`/knitting/orders/${order.knitting_order_id}/rolls`, { ...form, idempotency_key: key.current }))
-        if (res) { key.current = newKey(); setRoll(res.data); reload() }
+        const res = await send(() => API.post(`/processing/lots/${lot.lot_id}/receipts`, { idempotency_key: key.current, outputs: [form] }))
+        if (!res) return
+        key.current = newKey()
+        const newest = res.data.outputs.reduce((a, b) => (Number(b.output_id) > Number(a.output_id) ? b : a))
+        setCode(newest.than_code)
     }
     return (
         <form onSubmit={save}>
-            <h2>{order.machine_code || order.order_number} · {order.fabric_name}</h2>
-            <label><span>{t.weight_kg}</span><input type="number" inputMode="decimal" min="0.01" step="0.001" required value={form.weight_kg} onChange={(e) => setForm({ ...form, weight_kg: e.target.value })} /></label>
-            <label><span>{t.length_optional}</span><input type="number" inputMode="decimal" min="0.01" step="0.01" value={form.length_m} onChange={(e) => setForm({ ...form, length_m: e.target.value })} /></label>
+            <h2>{lot.lot_number}{lot.target_color && ` · ${lot.target_color}`}</h2>
+            <label><span>{t.length} ({t.meter})</span>
+                <input type="number" inputMode="decimal" min="0.01" step="0.01" required value={form.meters} onChange={(e) => setForm({ ...form, meters: e.target.value })} /></label>
+            <Quality t={t} value={form.disposition} onPick={(disposition) => setForm({ ...form, disposition })} />
             {error && <p className="floor-error" role="alert">{error}</p>}
             <button className="floor-big" disabled={busy}>{busy ? t.saving : t.save}</button>
         </form>
@@ -261,11 +267,12 @@ function Store({ t }) {
                     <button className="floor-big" disabled={busy}>{busy ? t.saving : t.move}</button>
                 </form>
             )}
+            {found?.kind === 'lot' && <div className="floor-card"><strong>{found.code}</strong><span>{found.target_color}</span></div>}
         </>
     )
 }
 
-const SCREENS = { weave: Weave, grey: Grey, knit: Knit, check: Check, store: Store }
+const SCREENS = { weave: Weave, grey: Grey, check: Check, process: Process, store: Store }
 
 export default function FloorApp({ user, onDesk, onLogout }) {
     const [lang, setLang] = useState(() => {
@@ -273,7 +280,7 @@ export default function FloorApp({ user, onDesk, onLogout }) {
         return STRINGS[saved] ? saved : 'en'
     })
     const [jobs, setJobs] = useState([])
-    const [work, setWork] = useState({ orders: [], knitting: [] })
+    const [work, setWork] = useState({ orders: [], lots: [] })
     const [job, setJob] = useState(null)
     const t = STRINGS[lang]
     const { error, send } = useSend(t)
@@ -296,7 +303,7 @@ export default function FloorApp({ user, onDesk, onLogout }) {
             <main>
                 <h1>{job ? t[job] : t.choose_job}</h1>
                 {error && <p className="floor-error" role="alert">{error}</p>}
-                {job ? <Screen t={t} orders={work.orders} knitting={work.knitting} reload={loadWork} /> : jobs.map((j) => (
+                {job ? <Screen t={t} orders={work.orders} lots={work.lots} reload={loadWork} /> : jobs.map((j) => (
                     <button key={j} type="button" className="floor-row" onClick={() => open(j)}><strong>{t[j]}</strong><span>{t[`${j}_hint`]}</span></button>
                 ))}
             </main>

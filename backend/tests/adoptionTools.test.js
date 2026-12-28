@@ -68,7 +68,7 @@ describe('Adoption tools', () => {
     });
 
     after(async () => {
-        for (const t of ['import_batches', 'knitting_orders', 'knitting_fabric_yarns', 'knitting_fabrics',
+        for (const t of ['import_batches', 'process_cost_entries', 'process_lot_outputs', 'process_receipts', 'process_lot_inputs', 'process_lots',
             'credit_notes', 'payments', 'invoices', 'weaving_roll_inspections', 'inventory_movements', 'yarn_movements', 'weaving_grey_rolls', 'thans',
             'weaving_shift_entries', 'weaving_beams', 'weaving_production_orders', 'weaving_looms', 'fabric_constructions', 'yarn_lots', 'yarn_specs',
             'retailers', 'suppliers', 'app_settings', 'audit_logs', 'organization_members', 'users']) {
@@ -88,7 +88,7 @@ describe('Adoption tools', () => {
             assert.equal(Number(t.remaining_stock), 91.44);
             assert.equal(Number(t.selling_price), 100);
             // 50 kg × 100 = 5000 over 100 yd = 50/yd = 54.68/m. Total value is the same either way.
-            assert.equal(Number(t.cost_per_meter), 25.66); // open order: planned 0.2346 kg a yard at 100, then per metre
+            assert.equal(Number(t.cost_per_meter), 54.68);
             const { reconciliation: rec = null, ...rest } = await ok('GET', `/weaving/orders/${order.production_order_id}/reconciliation`, owner);
             assert.equal((rec || rest).output_reconciliation.warehouse_thans.remaining_qty, 100);
 
@@ -103,7 +103,7 @@ describe('Adoption tools', () => {
             const r = await roll(await weave('meter'), 100);
             await accept(r);
             const t = await stockOf(r);
-            assert.deepEqual([t.meter_length, t.cost_per_meter, t.selling_price].map(Number), [100, 23.46, 91.44]);
+            assert.deepEqual([t.meter_length, t.cost_per_meter, t.selling_price].map(Number), [100, 50, 91.44]);
         });
 
         it('repairs old yard rolls once, keeping metres already sold and hand-set prices', async () => {
@@ -199,26 +199,21 @@ describe('Adoption tools', () => {
 
     describe('modules', () => {
         it('stops new work when off, refuses while work is open, and is owner only', async () => {
-            const { spec } = await ok('POST', '/weaving/yarn-specs', owner, { spec_code: `KM${nonce}`, yarn_name: 'Y', yarn_count: '30s' });
-            const { fabric_id } = await ok('POST', '/knitting/fabrics', owner, {
-                fabric_code: `KM${nonce}`, fabric_name: 'Jersey', dia_inches: 30, gauge: 24, stitch_length_mm: 2.6, gsm: 160, open_width_inches: 72,
-                yarns: [{ yarn_spec_id: spec.yarn_spec_id, share_pct: 100 }],
-            });
-            const plan = () => api('POST', '/knitting/orders', staff, { fabric_id, planned_kg: 100 });
-            const set = (is_on, token = owner) => api('PUT', '/setup/modules/knitting', token, { is_on });
+            const than = Number((await pool.query(
+                `INSERT INTO thans (organization_id, than_code, fabric_type, meter_length, remaining_stock, cost_per_meter, selling_price) VALUES (?, ?, 'P', 100, 100, 10, 20)`,
+                [orgId, `MOD-${nonce}`])).insertId);
+            const issue = () => api('POST', '/processing/lots', staff, { process_type: 'washing', target_selling_price: 30, inputs: [{ than_id: than, meters: 10 }] });
+            const set = (is_on, token = owner) => api('PUT', '/setup/modules/washing', token, { is_on });
             assert.equal((await set(false, staff)).status, 403);
             assert.equal((await set(false)).status, 200);
-            assert.equal((await plan()).data.code, 'MODULE_OFF');
-            const { modules } = await ok('GET', '/setup/modules', outsider);
-            assert.ok(modules.every((m) => m.is_on), 'other tenants unaffected');
-            assert.deepEqual(modules.filter((m) => m.group === 'Manufacturing').map((m) => m.code), ['weaving', 'knitting']);
+            assert.equal((await issue()).data.code, 'MODULE_OFF');
+            const tile = (await ok('GET', '/processing/summary', staff)).processes.find((p) => p.code === 'washing');
+            assert.equal(tile.is_on, false);
+            assert.ok((await ok('GET', '/setup/modules', outsider)).modules.every((m) => m.is_on), 'other tenants unaffected');
             await set(true);
-            const made = await plan();
-            assert.equal(made.status, 201);
+            assert.equal((await issue()).status, 201);
             assert.equal((await set(false)).data.code, 'MODULE_HAS_OPEN_WORK');
-            await ok('POST', `/knitting/orders/${made.data.knitting_order_id}/close`, staff, { status: 'cancelled' });
             assert.equal((await api('PUT', '/setup/modules/weaving', owner, { is_on: false })).data.code, 'MODULE_HAS_OPEN_WORK');
-            assert.equal((await api('GET', '/processing/summary', owner)).status, 404, 'other processes are gone');
         });
     });
 

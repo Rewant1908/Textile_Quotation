@@ -151,25 +151,6 @@ export async function computeOrderCosting(conn, orgId, orderId) {
     const costPerUnit = outputBasisQty > 0 && totalRecordedCost > 0 ? roundNum(totalRecordedCost / outputBasisQty, 2) : null;
     const costPerAcceptedUnit = acceptedLength > 0 && totalRecordedCost > 0 ? roundNum(totalRecordedCost / acceptedLength, 2) : null;
 
-    // Yarn and sizing are paid for the whole warp up front. Until the order closes, charge each unit only its share,
-    // so the first rolls do not carry the cost of cloth that is still to be woven.
-    let stockCostPerUnit = costPerUnit;
-    if (order.status !== 'completed' && costPerUnit !== null) {
-        const averageCost = (specId) => {
-            const issued = yarnMovements.filter((m) => m.movement_type === 'issue' && Number(m.yarn_spec_id) === Number(specId));
-            const qty = issued.reduce((s, m) => s + Number(m.quantity), 0);
-            return qty > 0 ? issued.reduce((s, m) => s + Number(m.quantity) * Number(m.unit_cost ?? m.lot_unit_cost ?? 0), 0) / qty : 0;
-        };
-        const plannedYarn = (averageCost(order.warp_yarn_spec_id) * Number(order.planned_warp_qty) + averageCost(order.weft_yarn_spec_id) * Number(order.planned_weft_qty)) / Number(order.planned_qty);
-        const [{ beamed }] = await conn.query(
-            "SELECT COALESCE(SUM(planned_length), 0) AS beamed FROM weaving_beams WHERE organization_id = ? AND production_order_id = ? AND status NOT IN ('scrapped','returned')", [orgId, orderId]);
-        // Extra yarn counts too, spread over the ordered quantity; once that much is woven this is simply the real cost.
-        const spread = totalYarnCost / Math.max(outputBasisQty, Number(order.planned_qty));
-        const yarnPerUnit = Math.min(totalYarnCost / outputBasisQty, Math.max(plannedYarn, spread));
-        stockCostPerUnit = roundNum(yarnPerUnit + conversionByType.sizing / Math.max(outputBasisQty, Number(beamed))
-            + (totalConversionCost - conversionByType.sizing) / outputBasisQty, 2) || null;
-    }
-
     const hasYarnActivity = roundNum(netWarpQty + netWeftQty + netOtherYarnQty, 3) > 0;
     const missingComponents = [];
     if (!hasYarnActivity) missingComponents.push('yarn_issues');
@@ -229,7 +210,6 @@ export async function computeOrderCosting(conn, orgId, orderId) {
             total_recorded_cost: totalRecordedCost,
             cost_per_output_unit: costPerUnit,
             cost_per_accepted_unit: costPerAcceptedUnit,
-            stock_cost_per_unit: stockCostPerUnit,
             output_basis: totalReceivedLength > 0 ? 'received_rolls' : 'shift_reported',
             cost_basis_complete: missingComponents.length === 0,
             missing_cost_components: missingComponents,
@@ -364,17 +344,6 @@ async function syncRollToThan(conn, orgId, rollId) {
     return than_id;
 }
 
-/** Once an order is finished its real cost is known, so the rolls still in stock are restated at it. */
-export async function restateRollCosts(conn, orgId, orderId) {
-    const { totals, unit } = await computeOrderCosting(conn, orgId, orderId);
-    if (totals.cost_per_output_unit === null) return;
-    await conn.query('UPDATE weaving_grey_rolls SET unit_cost_snapshot = ? WHERE organization_id = ? AND production_order_id = ?', [totals.cost_per_output_unit, orgId, orderId]);
-    await conn.query(
-        `UPDATE thans t JOIN weaving_grey_rolls g ON g.than_id = t.than_id AND g.organization_id = t.organization_id
-         SET t.cost_per_meter = ? WHERE t.organization_id = ? AND g.production_order_id = ? AND t.remaining_stock > 0`,
-        [rateToPerMeter(totals.cost_per_output_unit, unit), orgId, orderId]);
-}
-
 export async function receiveGreyRoll(pool, orgId, payload, actor = {}) {
     const production_order_id = Number(payload.production_order_id);
     const measured_length = assertPositiveNumber(payload.measured_length, 'measured_length');
@@ -433,22 +402,8 @@ export async function receiveGreyRoll(pool, orgId, payload, actor = {}) {
             }
         }
 
-        if (order.made_by === 'outside') {
-            // No shift log outside, so the received roll is the production, and it carries the weaver's charge.
-            if (order.status === 'completed') throw new WeavingError('This order is already completed', 409, 'ORDER_COMPLETED');
-            const produced = roundNum(Number(order.produced_qty) + measured_length, 2);
-            await conn.query('UPDATE weaving_production_orders SET produced_qty = ?, status = ? WHERE production_order_id = ? AND organization_id = ?',
-                [produced, produced < Number(order.planned_qty) ? 'partially_produced' : 'in_progress', production_order_id, orgId]);
-            if (Number(order.job_rate) > 0) {
-                await conn.query(
-                    `INSERT INTO weaving_cost_entries (organization_id, production_order_id, cost_type, amount, description, incurred_date, recorded_by)
-                     VALUES (?, ?, 'labor', ?, 'Outside weaving charge', ?, ?)`,
-                    [orgId, production_order_id, roundNum(measured_length * Number(order.job_rate), 2), toDateOnly(null, true), actor.user_id || null]);
-            }
-        }
-
         const costing = await computeOrderCosting(conn, orgId, production_order_id);
-        const unitCostSnapshot = costing.totals.stock_cost_per_unit;
+        const unitCostSnapshot = costing.totals.cost_per_output_unit;
 
         const tempCode = `TMP-GR-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
         const ins = await conn.query(
@@ -591,11 +546,11 @@ export async function inspectGreyRoll(pool, orgId, rollId, payload, actor = {}) 
         );
 
         const latestCosting = await computeOrderCosting(conn, orgId, roll.production_order_id);
-        if (latestCosting.totals.stock_cost_per_unit !== null) {
+        if (latestCosting.totals.cost_per_output_unit !== null) {
             await conn.query(
                 `UPDATE weaving_grey_rolls SET unit_cost_snapshot = ?
                  WHERE roll_id = ? AND organization_id = ?`,
-                [latestCosting.totals.stock_cost_per_unit, rollId, orgId]
+                [latestCosting.totals.cost_per_output_unit, rollId, orgId]
             );
         }
 
@@ -665,7 +620,7 @@ export async function listGreyRolls(pool, orgId, filters = {}) {
         return await conn.query(
             `SELECT wgr.*,
                     wpo.order_number,
-                    fc.construction_code, fc.construction_name, fc.target_width_inches,
+                    fc.construction_code, fc.construction_name,
                     wl.loom_code, wb.beam_code,
                     t.than_code, t.status AS than_status, t.remaining_stock AS than_remaining_stock,
                     (SELECT COUNT(*) FROM weaving_roll_inspections wri

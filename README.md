@@ -30,7 +30,7 @@ B2B textile wholesalers and grey-fabric mills do not operate like generic discre
 | **Automatic Dead-Stock Velocity** | Manual slow-moving stock reports | Trigger-backed `movement_speed` classifier (`new`, `fast`, `medium`, `slow`, `dead`) + liquidation clearance markdowns |
 | **Dealer Portal + WhatsApp Bot** | Separate third-party add-ons | Role-isolated **Dealer Cockpit** (tiered pricing, ageing stock offers, receivables ageing, Bilty/LR tracking, read-only Tax Invoices) + **WhatsApp Cloud API** bot |
 | **Multi-Agent AI Coordinator** | Read-only single chat widgets | **Coordinator Boss** + **13 specialist domains** backed by **77 tenant-scoped tools**, confirmation-gated production mutations, and SSE streaming ([Wiki](https://github.com/Rewant1908/CSE250-TextileQuotation/wiki/Multi-Agent-AI-Coordinator)) |
-| **Multi-Tenant SaaS Isolation** | Single-company DB or complex setup | Shared-schema `organization_id` across `AsyncLocalStorage` tenant context, `t:{orgId}:` Redis keys, audit logs, and SaaS billing |
+| **Multi-Tenant SaaS Isolation** | Single-company DB or complex setup | Shared-schema `organization_id` across **46 tables**, `AsyncLocalStorage` tenant context, `t:{orgId}:` Redis keys, audit logs, and SaaS billing |
 
 ---
 
@@ -57,19 +57,19 @@ MariaDB (46 tables, migrations 001–015, FOR UPDATE transactions, ACID triggers
 | Layer | Implementation |
 |---|---|
 | **Backend** | Node.js (ESM), Express 5, Zod config validation, Pino structured logging |
-| **Database** | MariaDB (`mariadb` pool), versioned SQL & JS migrations (`001`–`018`) in `backend/migrations/` |
+| **Database** | MariaDB (`mariadb` pool), **46 tables**, versioned SQL & JS migrations (`001`–`015`) in `backend/migrations/` |
 | **Cache & Queues** | Redis (`ioredis` / `redis`) + BullMQ worker (`backend/worker.js`), post-commit `invalidatePortalCaches()` |
 | **Auth & RBAC** | `bcrypt`, `jsonwebtoken` (HS256 with `org_id` & `role`), granular `PERMISSION_ROLES`, `scopeGuard` |
 | **AI Agents** | `@google/generative-ai` & `openai` SDK, SSE streaming, tenant-scoped `agent_memories` |
 | **Frontend** | React 19, Vite 8, Axios, `BroadcastChannel` + `useLiveSync`, modular components (`App.css` + `theme.css`) |
 | **Messaging** | Meta WhatsApp Cloud API (`/api/whatsapp`, `/webhooks/whatsapp`) |
-| **Testing & CI** | Node test runner (`node --test`), **168 automated tests**, ESLint, Vite build, k6 smoke test |
+| **Testing & CI** | Node test runner (`node --test`), **146 automated tests**, ESLint, Vite build, k6 smoke test |
 
 ---
 
 ## 4. Role-Based Portals & Modules
 
-### Admin / Owner Portal (`role: 'owner' | 'admin'`, dropdown top bar)
+### Admin / Owner Portal (`role: 'owner' | 'admin'` — 12 Tabs)
 1. **Operations** (`OperationsDashboard`) — Inventory KPIs, valuation & unrealized margin, live than search, rack transfers, shrinkage/damage adjustments, remnant filtering, and Cut-Piece Bundles.
 2. **Dead Stock** (`DeadStockAnalytics`) — 60+ day idle capital tracking, configurable threshold, clearance markdowns.
 3. **Analytics** (`AnalyticsDashboard`) — Monthly P&L, payment aging, GST/VAT Tax Register (sales/purchases/debit notes/HSN), Festival Demand Forecast, supplier/retailer margins.
@@ -80,8 +80,8 @@ MariaDB (46 tables, migrations 001–015, FOR UPDATE transactions, ACID triggers
 8. **Quotation Requests** (`QuotationHistory`) — Transactional quotation acceptance/decline, partial/full Bilty/LR dispatches, Tax Invoices, and Sales Return Credit Notes.
 9. **Manage Products** (`AdminProductManager`) — Catalogue CRUD with `hsn_code`, `min_order_qty`, `bale_price`, and `cut_price`.
 10. **AI Agents** (`AgentChat`) — SSE-streaming Coordinator Boss & specialists across wholesale, O2C, and weaving tools.
-11. **Weaving, Knitting and Yarn** (`components/weaving`, `components/knitting`, `components/yarn`, shared screens in `components/mill`) — see section 5. Staff see these menus and quotation requests; dealers see none of them.
-12. **Settings** (`components/settings`) — Business and tax, team, plan and bills, WhatsApp, departments, factory rules, staff phones, Excel import, Tally export, activity log and data export. Super admins also get all businesses and bank-transfer approvals.
+11. **Manufacturing** (`ManufacturingHub`) — Every textile process in one place. Bleaching, dyeing, printing, finishing, washing, coating and embroidery run on process lots (`ProcessLots`); spinning, knitting and garmenting are listed but not built yet. Weaving opens `WeavingDashboard`, the full grey-fabric weaving workspace (**Overview & Queue**, **Masters & Yarn Lots**, **Orders & Shifts**, **Warp Beams**, **Yarn Ledger & Trace**, **Grey Rolls & QC**, **Costing & Variance**; excluded from dealers).
+12. **SaaS Workspace Modal** (`SaasWorkspaceModal`) — Org branding, tax/currency config, team invitations, AI quota metering, WhatsApp credentials, audit log viewer, JSON export, and Super-Admin console.
 
 ### Dealer Portal (`role: 'dealer' | 'user' | 'staff'`)
 1. **Dealer Cockpit** (`DealerDashboard`) — Personal KPIs, credit exposure card, auto-synced quotation overview, and scoped Dealer AI Assistant.
@@ -106,33 +106,27 @@ Yarn Purchase / Opening Stock (yarn_specs + yarn_lots + 'receipt' yarn_movements
 ```
 
 - Theoretical yarn requirements (`planned_warp_qty`, `planned_weft_qty`) are explicitly separated as **`[ESTIMATE]`** from posted **`[ACTUAL]`** yarn issues, shift production, grey roll receipts, and recorded labor/overhead costs.
-- Tenants can configure `weaving_sell_uninspected` and `weaving_allow_concurrent_beam` under **Settings, Factory rules** (`WEAVING_APPROVE_EXCEPTION`).
+- Tenants can configure `weaving_sell_uninspected` and `weaving_allow_concurrent_beam` under **Overview & Queue** (`WEAVING_APPROVE_EXCEPTION`).
 
 ---
 
-### Weaving
+### Fabric processing (dyeing, printing, finishing …)
 
-Menu order follows the cloth: plan, prepare, loom shed, finish, money, set up. API: `/api/weaving` and `/api/mill`.
+```text
+Available rolls (`thans`) ─► Process lot (in-house or job worker) ─► Receipts (partial allowed) ─► QC ─► New rolls ─► Sale or next process
+```
 
-- **Fabrics** work out ends, yarn per metre, GSM and loom output from yarn count, ends, picks, width and crimp.
-- **Warping and sizing**: a warp set takes yarn, records warping and sizing waste and cost, and makes beams. Sizing can be done outside.
-- **Loom board**: each loom's order, metres left on its beam, the day the beam runs out, and seven-day efficiency. One order can run on several looms.
-- **Shift log** keeps stops by reason. Efficiency is picks made against picks possible at the loom's speed over the whole shift.
-- **Inspection** uses the four-point system and suggests a grade. Only passed rolls become stock.
-- **Outside weavers**: yarn sent, fabric back, allowed loss and any shortage.
-- **Wages** are piece rates from the shift log. Posting locks the shifts and charges each order.
-- **Cost of open orders**: yarn is spread over the ordered quantity and sizing over the beamed length. Completing an order restates its stock at the real cost.
+- Issuing deducts metres under a row lock and posts a `transfer`, so processing never affects sales velocity.
+- Cost per metre is an estimate until the lot closes. Closing fixes it: accepted metres absorb fabric, job charge, process costs, normal loss and rejects.
+- Loss more than 1% above the lot's expected loss needs an owner/admin and a written reason.
+- API: `/api/processing`. Job charges are included in roll cost but are not yet posted to supplier payables.
 
-### Knitting
+### Setup and phone screens
 
-API: `/api/knitting` and `/api/mill`. Orders are in kg and go only to machines with the fabric's diameter and gauge. The machine plan shows each queue and free date. Yarn is issued by lot, with a warning before two lots of one yarn are mixed. Rolls are weighed, inspected, and stocked in metres.
-
-### Settings and phone screens
-
-Under **Settings** (API under `/api/setup`):
+**Setup** (owner/admin tab, API under `/api/setup`):
 
 - **Import data**: fabric rolls, customers, suppliers and yarn from `.xlsx` or `.csv`. Every row is checked first; one bad row means nothing is saved. Lengths in yards are stored in metres.
-- **Departments**: switch weaving, knitting or office areas on or off. A mill department that is off refuses new jobs in the API too. Office switches only hide menu screens.
+- **Departments**: switch processes on or off. A manufacturing process that is off refuses new jobs in the API too. Office switches only hide menu screens.
 - **Staff phones**: choose which jobs each staff member sees. This is not a permission.
 - **Tally export**: ledgers and sales, receipt and credit-note vouchers as TallyPrime XML. Purchases and job-work bills are not exported.
 
@@ -140,7 +134,7 @@ Under **Settings** (API under `/api/setup`):
 
 Warehouse stock (`thans`) is always in metres. Convert with `backend/services/units.js` whenever a weaving order quantity becomes stock. Migration 016 corrects rolls that were stocked in yards before this rule existed.
 
-## 6. Database Schema & Migrations (`001`–`018`)
+## 6. Database Schema & Migrations (`001`–`017`)
 
 Managed via `backend/migrations/runner.js`:
 - `001_baseline` – `003_import_memory_files`: Core wholesale/O2C tables, triggers, and DB-backed `agent_memories`.
@@ -150,9 +144,7 @@ Managed via `backend/migrations/runner.js`:
 - `012_weaving_vertical`: Complete grey-fabric weaving schema (12 tables + `thans.stock_source` & `thans.weaving_roll_id`).
 - `013_acid_constraints`: Hardened DB triggers enforcing quotation stock availability (`SIGNAL SQLSTATE '45000'`) and immutable quotation lifecycle rules.
 - `014_repair_beam_consumption`: Rebuilds `weaving_beams.warp_qty_consumed` from the yarn ledger.
-- `015_processing_vertical`: Process lots. The screens and API were removed; the tables stay so old records are not lost.
-- `016_yard_rolls_to_metres`, `017_adoption_tools`: Yard correction; import history and staff phone jobs.
-- `018_weaving_knitting_depth`: Warp sets, knitting, workers, wages, machine stops and upkeep.
+- `015_processing_vertical`: Process lots, inputs, receipts, outputs and cost entries.
 
 ---
 
@@ -166,12 +158,6 @@ cp backend/.env.example backend/.env
 # Configure MariaDB credentials, JWT_SECRET (>=32 chars), REDIS_URL,
 # and GEMINI_API_KEY (AGENT_PROVIDER=gemini) or OPENAI_API_KEY + OPENAI_BASE_URL (AGENT_PROVIDER=openai)
 ```
-
-Optional settings:
-
-- `SECRETS_KEY`: encrypts saved WhatsApp tokens. Without it a key is derived from `JWT_SECRET`, so changing `JWT_SECRET` means entering the token again.
-- `KHALTI_SECRET_KEY`, or `ESEWA_SECRET_KEY` with `ESEWA_MERCHANT_CODE`: online plan payments. Without them only bank transfer is offered.
-- `BILLING_SANDBOX=1`: fake payments for local testing. Never set it on a live server.
 
 ### 2. Migrate Database & Optional Seed Data
 ```bash
@@ -189,7 +175,7 @@ cd frontend && npm run dev    # Frontend SPA on http://localhost:5173
 
 ### 4. Run Automated Tests & Checks
 ```bash
-npm test                                  # 168 tests (Node test runner)
+npm test                                  # 146 tests (Node test runner)
 cd frontend && npm run build              # Vite production bundle check
 npm run backup                            # Compressed MariaDB backup to backups/
 k6 run tests/load/k6-erp-smoke.js         # Load test smoke script

@@ -17,7 +17,6 @@
 //   NODE_ENV=development → 'hello_world' (en_US) — works with Meta test number
 //   NODE_ENV=production  → 'quotations'  (en)    — works with real registered number
 
-import { open } from './secretBox.js';
 import { createHmac }   from 'crypto'
 import { runAgent }     from '../agents/runner/agentRunner.js'
 import { runWithTools } from '../agents/runner/toolRunner.js'
@@ -303,7 +302,7 @@ async function resolveWhatsAppCreds(explicitOrgId) {
             [orgId]
         )
         if (org?.whatsapp_phone_number_id) phoneNumberId = org.whatsapp_phone_number_id
-        if (org?.whatsapp_token_enc)       accessToken   = open(org.whatsapp_token_enc)
+        if (org?.whatsapp_token_enc)       accessToken   = org.whatsapp_token_enc
     } catch {
         // Fallback cleanly to env creds if DB lookup fails
     }

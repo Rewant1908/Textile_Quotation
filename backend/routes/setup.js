@@ -10,7 +10,7 @@ import * as floor from '../services/floorService.js';
 
 const router = express.Router();
 
-router.get('/modules', ...handle('MILL_VIEW', async (req) => ({ modules: await modules.listModules(pool, req.orgId) })));
+router.get('/modules', ...handle('PROCESS_VIEW', async (req) => ({ modules: await modules.listModules(pool, req.orgId) })));
 router.put('/modules/:code', ...handle('MANAGE_SYSTEM', async (req) => ({
     modules: await modules.setModule(pool, req.orgId, req.params.code, req.body?.is_on, actorFromReq(req)),
 })));
